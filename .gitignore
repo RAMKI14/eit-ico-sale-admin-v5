@@ -1,0 +1,38 @@
+# --- SECURITY (CRITICAL) ---
+.env
+.env.local
+.env.development
+.env.test
+.env.production
+
+# --- DEPENDENCIES ---
+node_modules
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- BUILD OUTPUT ---
+dist
+dist-ssr
+*.local
+
+# --- OS JUNK ---
+.DS_Store
+Thumbs.db
+
+# --- EDITOR SETTINGS ---
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+
+frontend-config.json
+/src/frontend-config.json
+
+# Dev tools
+git-commit-msg.sh

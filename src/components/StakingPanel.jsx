@@ -602,7 +602,7 @@ const StakingPanel = ({ signer, addresses, setStatus, isProcessing, setIsProcess
                 <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest">Tier</th>
                 <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest">Amount</th>
                 <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest">Duration</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest">Consent</th>
+                <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest">Tx Hash</th>
                 <th className="px-6 py-4 text-[10px] font-black text-gray-500 uppercase tracking-widest text-right">Timestamp</th>
               </tr>
             </thead>
@@ -614,10 +614,22 @@ const StakingPanel = ({ signer, addresses, setStatus, isProcessing, setIsProcess
                   <td className="px-6 py-4 text-xs font-black text-white">{Number(c.amount).toLocaleString()} EIT</td>
                   <td className="px-6 py-4 text-[10px] font-medium text-gray-400">{c.lockDuration / (365*24*3600)} Year</td>
                   <td className="px-6 py-4">
-                    <div className="flex items-center gap-2 text-green-500">
-                      <UserCheck size={14} />
-                      <span className="text-[10px] font-black uppercase tracking-tight">Verified</span>
-                    </div>
+                    {c.txHash ? (
+                      <a 
+                        href={`https://amoy.polygonscan.com/tx/${c.txHash}`} 
+                        target="_blank" 
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1.5 text-blue-400 hover:text-blue-300 transition-colors group/link"
+                      >
+                        <span className="font-mono text-[10px]">{c.txHash.substring(0, 6)}...{c.txHash.slice(-4)}</span>
+                        <ArrowUpRight size={12} className="group-hover/link:translate-x-0.5 group-hover/link:-translate-y-0.5 transition-transform" />
+                      </a>
+                    ) : (
+                      <div className="flex items-center gap-2 text-green-500/50">
+                        <UserCheck size={14} />
+                        <span className="text-[10px] font-black uppercase tracking-tight">Legacy Verified</span>
+                      </div>
+                    )}
                   </td>
                   <td className="px-6 py-4 text-right text-[10px] font-medium text-gray-500">{new Date(c.timestamp).toLocaleString()}</td>
                 </tr>

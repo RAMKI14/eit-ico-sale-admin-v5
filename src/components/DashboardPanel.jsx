@@ -5,6 +5,7 @@ import { ethers } from 'ethers';
 import TokenABI from '../EnsureInsuredToken.json';
 import CrowdsaleABI from '../EITCrowdsale.json';
 import { API_URL } from '../utils/logger';
+import { MULTICHAIN_CONFIG } from '../multichain-config';
 
 // --- HELPER: Number Formatter ---
 const formatCompact = (val) => {
@@ -129,7 +130,7 @@ const DistributionCard = ({ title, value, sub, theme, icon: Icon, percentage, us
                     <div className="text-gray-400 text-[11px] font-semibold uppercase tracking-wider">{title}</div>
                     {Icon && (
                         <div className={`p-2 rounded-xl ${currentTheme.iconBg} ${currentTheme.text}`}>
-                            <Icon size={18} />
+                             <Icon size={24} />
                         </div>
                     )}
                 </div>
@@ -231,6 +232,7 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
         arbitrum: { price: "--", updatedAt: "--", staleness: 0, status: "Checking", label: "ETH/USD (Arb)" }
     });
 
+    const [networkStatus, setNetworkStatus] = useState({}); // { chainId: 'online' | 'offline' }
     const [icoStats, setIcoStats] = useState({
         totalRaisedUsd: "0",
         totalSold: "0",
@@ -586,6 +588,20 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
         });
     };
 
+    const checkNetworkHealth = async () => {
+        const statusUpdate = {};
+        await Promise.all(Object.entries(MULTICHAIN_CONFIG).map(async ([id, cfg]) => {
+            try {
+                const tempProvider = new ethers.JsonRpcProvider(cfg.rpc);
+                await tempProvider.getNetwork();
+                statusUpdate[id] = 'online';
+            } catch (e) {
+                statusUpdate[id] = 'offline';
+            }
+        }));
+        if (isMounted.current) setNetworkStatus(statusUpdate);
+    };
+
 
     useEffect(() => {
         const timer = setInterval(() => {
@@ -597,13 +613,19 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
             fetchMultiChainOracles();
         }, 60000);
 
+        const healthTimer = setInterval(() => {
+            checkNetworkHealth();
+        }, 30000);
+
         fetchNetworkData();
         fetchMultiChainOracles();
+        checkNetworkHealth();
         
         return () => {
             isMounted.current = false;
             clearInterval(timer);
             clearInterval(oracleTimer);
+            clearInterval(healthTimer);
         };
     }, [adminKey, account, connectedChainId, addresses]);
 
@@ -1265,7 +1287,7 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
                     <div>
                         <div className="flex justify-between items-start mb-1">
                             <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Raised (USD)</div>
-                            <Globe size={12} className="text-accent-gold opacity-50" />
+                            <Globe size={20} className="text-accent-gold opacity-50 transition-transform group-hover:scale-110" />
                         </div>
                         <div className="text-2xl font-semibold text-white">${formatCompact(icoStats.totalRaisedUsd)}</div>
                     </div>
@@ -1351,7 +1373,7 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
                     <div>
                         <div className="flex justify-between items-start mb-1">
                             <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Tokens Sold</div>
-                            <Activity size={12} className="text-accent-blue opacity-50" />
+                            <Activity size={20} className="text-accent-blue opacity-50 transition-transform group-hover:scale-110" />
                         </div>
                         <div className="text-2xl font-semibold text-white">
                             {formatCompact(icoStats.totalSold || 0)}
@@ -1388,7 +1410,7 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
                     <div className="mt-3 pt-3 border-t border-white/5 flex justify-between items-center">
                         <span className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Investors</span>
                         <div className="flex items-center gap-1.5 text-accent-pink bg-accent-pink/10 px-2 py-0.5 rounded border border-accent-pink/20 font-mono text-xs">
-                            <Users size={12} />
+                            <Users size={16} />
                             {icoStats.investorCount}
                         </div>
                     </div>
@@ -1397,8 +1419,27 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
                 {/* Panel 3: Sale Stage & Time */}
                 <div className="glass-card p-4 flex flex-col justify-between relative overflow-hidden group">
                     <div>
-                        <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider mb-1 flex justify-between">
-                            <span>Current Sale Stage</span>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider mb-2 flex justify-between items-center border-b border-white/5 pb-2">
+                            <span className="flex items-center gap-1.5 text-gray-500"><Globe size={12} className="text-accent-blue" /> Network Pulse</span>
+                            <div className="flex gap-2.5">
+                                {Object.entries(MULTICHAIN_CONFIG).map(([id, cfg]) => {
+                                    const status = networkStatus[id];
+                                    const isConnectedNet = Number(id) === Number(connectedChainId);
+                                    
+                                    return (
+                                        <div key={id} className="flex items-center gap-1 group/net cursor-help relative" title={`${cfg.name}: ${status || (isConnectedNet ? 'Online' : 'Checking...')}`}>
+                                            <div className={`w-2 h-2 rounded-full transition-all duration-500 ${
+                                                (status === 'online' || isConnectedNet) ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.7)] animate-pulse' : 
+                                                status === 'offline' ? 'bg-red-500 shadow-[0_0_10px_rgba(239,68,68,0.9)]' : 
+                                                'bg-gray-700 shadow-[0_0_5px_rgba(255,255,255,0.1)]'
+                                            }`}></div>
+                                            <span className="text-[8px] opacity-0 group-hover/net:opacity-100 transition-opacity bg-black/90 px-1.5 py-0.5 rounded absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap z-50 pointer-events-none border border-white/10">{cfg.name}</span>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                        <div className="flex justify-between items-center">
                             {icoStats.active === "ACTIVE" ? (
                                 <span className="text-green-400 font-mono flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-green-400 shadow-[0_0_10px_rgba(74,222,128,0.8)] animate-pulse"></span> Active: ✅</span>
                             ) : icoStats.active === "PAUSED" ? (
@@ -1429,7 +1470,7 @@ const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId 
                     {icoStats.stageConfigured && timeLeft && (
                         <div className="mt-3 pt-3 border-t border-white/5 flex justify-end items-center">
                             <div className="text-[10px] flex items-center gap-1 font-mono bg-black/30 px-2 py-1 rounded border border-white/10 text-gray-300">
-                                <Activity size={10} className="text-accent-blue" /> Ends in: {timeLeft}
+                                <Activity size={12} className="text-accent-blue" /> Ends in: {timeLeft}
                             </div>
                         </div>
                     )}

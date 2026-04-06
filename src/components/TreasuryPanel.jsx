@@ -8,44 +8,12 @@ import DistributorABI from '../EITDistributor.json';
 import SafeProposalModal from './SafeProposalModal';
 import { createSafeProposal, getSafeExecutionLabel, isSafeControlledMode } from '../utils/safeExecution';
 import TokenABI from '../EnsureInsuredToken.json';
-import { getChainConfig, getEthereumProvider } from '../multichain-config';
+import { getChainConfig, getEthereumProvider, getAdjustedGasSettings, getBufferedGasLimit } from '../multichain-config';
 const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProcessing, adminKey, showNotification }) => {
     const [nativeTokenSymbol, setNativeTokenSymbol] = useState("Asset");
     const [currentChainId, setCurrentChainId] = useState(null);
 
-    const getAdjustedGasSettings = async () => {
-        if (!signer?.provider) return {};
-        try {
-            const network = await signer.provider.getNetwork();
-            const chainId = Number(network.chainId);
-            const feeData = await signer.provider.getFeeData();
-            
-            // Polygon Amoy (80002) and Mainnet (137) often require a minimum of 30 Gwei
-            const isPolygon = chainId === 80002 || chainId === 137;
-            
-            if (isPolygon) {
-                const minGwei = ethers.parseUnits("30", "gwei");
-                
-                // If the network suggests higher than 30, use current. Otherwise, force 30.
-                const maxPriorityFee = feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas > minGwei 
-                    ? feeData.maxPriorityFeePerGas 
-                    : minGwei;
-                
-                const maxFee = feeData.maxFeePerGas && feeData.maxFeePerGas > minGwei 
-                    ? feeData.maxFeePerGas 
-                    : minGwei;
-
-                return {
-                    maxPriorityFeePerGas: maxPriorityFee,
-                    maxFeePerGas: maxFee
-                };
-            }
-            return {}; // Use defaults for other chains
-        } catch (e) {
-            console.warn("Gas estimation refinement failed:", e);
-            return {};
-        }
-    };
+    // Universal gas settings now imported from multichain-config
 
     useEffect(() => {
         const detect = async () => {
@@ -309,7 +277,7 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 try {
                     const crdAddr = addresses.CROWDSALE && typeof addresses.CROWDSALE === 'string' && addresses.CROWDSALE.startsWith('0x') ? addresses.CROWDSALE : ethers.ZeroAddress;
                     const contract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, signer);
-                    const gasOverrides = await getAdjustedGasSettings();
+                    const gasOverrides = await getAdjustedGasSettings(signer.provider, currentChainId);
                     const tx = await contract.withdrawUnsoldTokens(gasOverrides);
                     setStatus(`Transaction submitted... Hash: ${tx.hash.substring(0, 10)}...`);
                     
@@ -387,7 +355,7 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 try {
                     const distAddr = addresses.DISTRIBUTOR && typeof addresses.DISTRIBUTOR === 'string' && addresses.DISTRIBUTOR.startsWith('0x') ? addresses.DISTRIBUTOR : ethers.ZeroAddress;
                     const contract = new ethers.Contract(distAddr, DistributorABI.abi, signer);
-                    const gasOverrides = await getAdjustedGasSettings();
+                    const gasOverrides = await getAdjustedGasSettings(signer.provider, currentChainId);
                     const tx = await contract.withdrawEmergency(emergencyTokenAddress, ethers.parseUnits(sanitizedAmt, 18), gasOverrides);
                     setStatus(`Transaction submitted...`);
                     
@@ -520,7 +488,7 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
         setStatus(`Initiating ${refillTargetChain} Refill...`);
         try {
             const tokenContract = new ethers.Contract(addresses.EIT, TokenABI.abi, signer);
-            const gasOverrides = await getAdjustedGasSettings();
+            const gasOverrides = await getAdjustedGasSettings(signer.provider, currentChainId);
             const tx = await tokenContract.send(
                 sendParam,
                 msgFee,
@@ -630,7 +598,7 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 setStatus("Initiating Treasury Transfer...");
                 try {
                     let tx;
-                    const gasOverrides = await getAdjustedGasSettings();
+                    const gasOverrides = await getAdjustedGasSettings(signer.provider, currentChainId);
                     if (transferToken === "ETH") {
                         tx = await signer.sendTransaction({
                             to: transferRecipient,

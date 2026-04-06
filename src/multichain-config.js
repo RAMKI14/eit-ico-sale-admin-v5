@@ -1,13 +1,25 @@
 /**
  * Multi-Chain Configuration for EIT Admin Dashboard
- * This file maps Chain IDs to their respective contract deployments.
+ * This file maps Chain IDs to their respective contract deployments, 
+ * gas policies, and LayerZero metadata.
  */
 
 export const MULTICHAIN_CONFIG = {
-    // Polygon Amoy
+    // Polygon Amoy (Primary Hub)
     80002: {
         name: "Polygon Amoy",
         nativeToken: "POL",
+        layerZeroEid: 40267,
+        explorer: {
+            name: "PolygonScan",
+            url: "https://amoy.polygonscan.com"
+        },
+        rpc: "https://rpc-amoy.polygon.technology",
+        gasPolicy: {
+            gasPriceFloorGwei: "30", // Amoy often requires 30 Gwei minimum
+            priorityFeeGwei: "25",
+            gasLimitBuffer: 1.1 // 10% buffer
+        },
         addresses: {
             EIT: "0x51177f760c2a12d87Fa9aF8Fd09f14457723C831",
             CROWDSALE: "0x42f3D5d199c9E3267521AEFC41A428deB947F0eA",
@@ -22,10 +34,21 @@ export const MULTICHAIN_CONFIG = {
             DEPLOYMENT_BLOCK: 36134487
         }
     },
-    // Base Sepolia
+    // Base Sepolia (Spoke)
     84532: {
         name: "Base Sepolia",
         nativeToken: "ETH",
+        layerZeroEid: 40245,
+        explorer: {
+            name: "BaseScan",
+            url: "https://sepolia.basescan.org"
+        },
+        rpc: "https://sepolia.base.org",
+        gasPolicy: {
+            gasPriceFloorGwei: "0",
+            priorityFeeGwei: "1.5",
+            gasLimitBuffer: 1.15 // 15% buffer
+        },
         addresses: {
             EIT: "0xb3BaE83f8206Ba1785796Cc6DCB0cA63904704c9",
             CROWDSALE: "0xdCBFd70a8bB2Eb3Ed4F4b7133d3b822b5793F53B",
@@ -39,10 +62,21 @@ export const MULTICHAIN_CONFIG = {
             ADMIN_SAFE: "0x0000000000000000000000000000000000000000"
         }
     },
-    // Arbitrum Sepolia
+    // Arbitrum Sepolia (Spoke)
     421614: {
         name: "Arbitrum Sepolia",
         nativeToken: "ETH",
+        layerZeroEid: 40231,
+        explorer: {
+            name: "Arbiscan",
+            url: "https://sepolia.arbiscan.io"
+        },
+        rpc: "https://sepolia-rollup.arbitrum.io/rpc",
+        gasPolicy: {
+            gasPriceFloorGwei: "0",
+            priorityFeeGwei: "0.1",
+            gasLimitBuffer: 1.2 // 20% buffer (required for Arb base fee spikes)
+        },
         addresses: {
             EIT: "0xb3BaE83f8206Ba1785796Cc6DCB0cA63904704c9",
             CROWDSALE: "0xdCBFd70a8bB2Eb3Ed4F4b7133d3b822b5793F53B",
@@ -61,13 +95,56 @@ export const MULTICHAIN_CONFIG = {
 export const DEFAULT_CHAIN_ID = 80002;
 
 export const getChainConfig = (chainId) => {
-    return MULTICHAIN_CONFIG[Number(chainId)] || MULTICHAIN_CONFIG[DEFAULT_CHAIN_ID];
+    const id = Number(chainId);
+    return MULTICHAIN_CONFIG[id] || MULTICHAIN_CONFIG[DEFAULT_CHAIN_ID];
 };
 
 /**
- * When multiple wallet extensions are installed (e.g. TronLink + MetaMask),
- * window.ethereum may point to the WRONG provider. This finds the real MetaMask.
+ * Universal Gas Policy Engine
+ * Returns adjusted gas settings based on the target network's policy.
  */
+export const getAdjustedGasSettings = async (provider, chainId) => {
+    const config = getChainConfig(chainId);
+    const policy = config.gasPolicy;
+    
+    try {
+        const feeData = await provider.getFeeData();
+        
+        let maxPriorityFeePerGas = feeData.maxPriorityFeePerGas || ethers.parseUnits(policy.priorityFeeGwei, "gwei");
+        let maxFeePerGas = feeData.maxFeePerGas;
+
+        // Apply floor policy (e.g. Polygon 30 Gwei minimum)
+        const floor = ethers.parseUnits(policy.gasPriceFloorGwei, "gwei");
+        if (maxFeePerGas < floor) {
+            maxFeePerGas = floor;
+            // Ensure priority fee scales with floor
+            if (maxPriorityFeePerGas < ethers.parseUnits(policy.priorityFeeGwei, "gwei")) {
+                maxPriorityFeePerGas = ethers.parseUnits(policy.priorityFeeGwei, "gwei");
+            }
+        }
+
+        return {
+            maxPriorityFeePerGas,
+            maxFeePerGas
+        };
+    } catch (e) {
+        console.warn("[getAdjustedGasSettings] Failed to fetch fee data, using policy defaults", e);
+        return {
+            maxPriorityFeePerGas: ethers.parseUnits(policy.priorityFeeGwei, "gwei"),
+            maxFeePerGas: ethers.parseUnits(policy.gasPriceFloorGwei || "30", "gwei")
+        };
+    }
+};
+
+/**
+ * Returns the estimated gas with the network-specific buffer applied.
+ */
+export const getBufferedGasLimit = (estimation, chainId) => {
+    const config = getChainConfig(chainId);
+    const buffer = config.gasPolicy.gasLimitBuffer || 1.1;
+    return (estimation * BigInt(Math.floor(buffer * 100))) / 100n;
+};
+
 export const getEthereumProvider = () => {
     if (typeof window === 'undefined' || !window.ethereum) return null;
     if (window.ethereum.providers?.length) {

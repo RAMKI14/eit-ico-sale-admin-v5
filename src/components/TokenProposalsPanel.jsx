@@ -7,16 +7,23 @@ import { logAdminActivity } from '../utils/logger';
 import SafeProposalModal from './SafeProposalModal';
 import { createSafeProposal, getSafeExecutionLabel, isSafeControlledMode } from '../utils/safeExecution';
 import { MULTICHAIN_CONFIG } from '../multichain-config';
+import { fetchEventsInChunks } from '../utils/blockchainSync';
 
 const ERC20_ABI = [
     "function balanceOf(address account) view returns (uint256)",
     "function symbol() view returns (string)"
 ];
 
+let memoryCache = {
+    proposals: [],
+    activeTokens: [],
+    isLoaded: false
+};
+
 const TokenProposalsPanel = ({ signer, addresses, nativeTokenSymbol, connectedChainId, setStatus, isProcessing, setIsProcessing, adminKey, showNotification }) => {
-    const [proposals, setProposals] = useState([]);
-    const [activeTokens, setActiveTokens] = useState([]);
-    const [isLoadingData, setIsLoadingData] = useState(false);
+    const [proposals, setProposals] = useState(memoryCache.proposals);
+    const [activeTokens, setActiveTokens] = useState(memoryCache.activeTokens);
+    const [isLoadingData, setIsLoadingData] = useState(!memoryCache.isLoaded);
 
     // Form states
     const [proposalType, setProposalType] = useState("stable"); // stable, volatile, oracle
@@ -37,10 +44,12 @@ const TokenProposalsPanel = ({ signer, addresses, nativeTokenSymbol, connectedCh
     const adminSafeAddress = addresses.ADMIN_SAFE || "";
 
     useEffect(() => {
-        // Sync when either the signer or addresses prop updates
         if (signer && addresses?.CROWDSALE) {
-            console.log("[TokenQueue] lifecycle trigger: addresses or signer updated.");
-            fetchSystemState();
+            if (!memoryCache.isLoaded) {
+                fetchSystemState();
+            } else {
+                setIsLoadingData(false);
+            }
         }
     }, [signer, addresses?.CROWDSALE, connectedChainId]);
 
@@ -100,40 +109,10 @@ const TokenProposalsPanel = ({ signer, addresses, nativeTokenSymbol, connectedCh
             const contract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, provider);
             const filter = contract.filters.TokenProposed();
             
-            // Refined chunked fetcher
-            const fetchEventsInChunks = async (from, to, currentProvider) => {
-                const CHUNK_SIZE = 1000;
-                let allEvents = [];
-                let currentFrom = from;
-                
-                while (currentFrom <= to) {
-                    const currentTo = Math.min(currentFrom + CHUNK_SIZE, to);
-                    try {
-                        console.log(`[TokenQueue] Scanning ${currentFrom} -> ${currentTo}...`);
-                        const chunk = await contract.queryFilter(filter, currentFrom, currentTo);
-                        if (chunk.length > 0) allEvents = [...allEvents, ...chunk];
-                    } catch (e) {
-                        console.warn(`[TokenQueue] RPC Chunk error, trying one more time...`);
-                        try {
-                            const retryChunk = await contract.queryFilter(filter, currentFrom, currentTo);
-                            if (retryChunk.length > 0) allEvents = [...allEvents, ...retryChunk];
-                        } catch (inner) {}
-                    }
-                    currentFrom = currentTo + 1;
-                }
-                return allEvents;
-            };
+            const bridgeProvider = new ethers.JsonRpcProvider("https://polygon-amoy.drpc.org");
+            const bridgeContract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, bridgeProvider);
 
-            let events = await fetchEventsInChunks(startBlock, latestBlock, provider);
-            
-            // Emergency Recovery: If primary connection returns zero, force a bridge scan
-            if (events.length === 0 && provider instanceof ethers.BrowserProvider) {
-                console.log("[TokenQueue] Secondary Investigations: Bridging to public RPC...");
-                const bridgeProvider = new ethers.JsonRpcProvider("https://polygon-amoy.drpc.org");
-                const bridgeContract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, bridgeProvider);
-                events = await bridgeContract.queryFilter(filter, startBlock, latestBlock);
-            }
-
+            let events = await fetchEventsInChunks(filter, startBlock, latestBlock, contract, bridgeContract, setStatus);
             console.log(`[TokenQueue] INVESTIGATION COMPLETE. Found ${events.length} total events.`);
 
             const pLoaded = [];
@@ -262,6 +241,9 @@ const TokenProposalsPanel = ({ signer, addresses, nativeTokenSymbol, connectedCh
                 });
             }
             setActiveTokens(tLoaded);
+            memoryCache.proposals = pLoaded.reverse();
+            memoryCache.activeTokens = tLoaded;
+            memoryCache.isLoaded = true;
             setStatus("✅ State Synced");
         } catch (error) {
             handleError(error);

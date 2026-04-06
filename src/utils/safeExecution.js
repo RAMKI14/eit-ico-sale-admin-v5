@@ -9,7 +9,10 @@ const serializeValue = (value) => {
     return value;
 };
 
-export const isSafeControlledMode = (addresses = {}) => Boolean(addresses.ADMIN_SAFE || addresses.TREASURY_SAFE);
+export const isSafeControlledMode = (addresses = {}) => {
+    const isValid = (addr) => Boolean(addr && addr !== ethers.ZeroAddress && addr !== "0x0000000000000000000000000000000000000000");
+    return isValid(addresses.ADMIN_SAFE) || isValid(addresses.TREASURY_SAFE);
+};
 
 export const getSafeExecutionLabel = (addresses = {}) => (
     isSafeControlledMode(addresses) ? "Safe Proposal Mode" : "Connected Signer Mode"

@@ -808,23 +808,23 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                         let oracleStaleness = 0;
                         let oracleUpdatedAt = "--";
 
-                        const fetches = [];
-
-                        fetches.push(
-                            crowdsale.phases(pIndex).then(phaseStruct => {
-                                phaseTargetUsd = ethers.formatUnits(phaseStruct.targetUSD, 18);
-                                currentPhaseLabel = `Phase ${Number(pIndex) + 1}`;
-                                hasPhases = true;
-                            }).catch(() => {
-                                hasPhases = false;
-                            })
-                        );
+                        try {
+                            const phaseStruct = await crowdsale.phases(pIndex);
+                            phaseTargetUsd = ethers.formatUnits(phaseStruct.targetUSD, 18);
+                            currentPhaseLabel = `Phase ${Number(pIndex) + 1}`;
+                            hasPhases = true;
+                        } catch (e) {
+                            hasPhases = false;
+                        }
 
                         // --- ORACLE FETCHING DECOUPLED TO INDEPENDENT FUNCTION (SEE BELOW) ---
 
-                        // --- PERF FIX 4: Remove redundant queryFilter, use backend totals directly ---
+                        // --- PERF FIX 4: Use backend totals directly for Global Raised calculation ---
                         let totalSold = 0;
                         let totalRaised = 0;
+                        let polygonRaised = 0;
+                        let baseArbRaised = 0;
+                        let stableRaised = 0;
                         let seedSold = 0;
                         let privateSold = 0;
                         let publicSold = 0;
@@ -836,27 +836,47 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
 
                             backendData.salesLog.forEach(sale => {
                                 const amt = Number(sale.amount || 0);
+                                const role = (sale.role || "").toUpperCase();
+                                
+                                // 1. Determine local USD value for this record
+                                // Use amountUSD for accurate total value tracking, fallback to EIT * price if needed
                                 let usd = Number(sale.amountUSD || 0);
-
                                 if (!usd || usd === 0) {
-                                    if (sale.role === 'SEED') usd = amt * 0.001;
-                                    else if (sale.role === 'PRIVATE') usd = amt * 0.002;
-                                    else usd = amt * 0.005;
+                                    const price = Number(sale.eitPrice || (role.startsWith("SEED") ? 0.001 : role.startsWith("PRIVATE") ? 0.002 : 0.015));
+                                    usd = amt * price;
                                 }
 
                                 totalSold += amt;
                                 totalRaised += usd;
 
-                                if (sale.role === 'SEED') seedSold += amt;
-                                else if (sale.role === 'PRIVATE') privateSold += amt;
-                                else publicSold += amt;
+                                // Track chain-specific contributions for the Global Heatmap
+                                const crypto = (sale.crypto || "ETH").toUpperCase();
+                                if (crypto === "POL" || crypto === "MATIC") polygonRaised += usd;
+                                else if (crypto === "ETH") baseArbRaised += usd;
+                                else stableRaised += usd; // USDT/USDC across all chains
+
+                                if (role.startsWith('SEED')) {
+                                    seedSold += amt;
+                                } else if (role.startsWith('PRIVATE')) {
+                                    privateSold += amt;
+                                } else {
+                                    publicSold += amt;
+                                }
                             });
                         } else {
-                            // Fallback
+                            // Fallback to minimal on-chain + static logic if backend is unreachable
                             if (backendData.vestingList && Array.isArray(backendData.vestingList)) {
                                 backendData.vestingList.forEach(entry => {
-                                    if (entry.role === 'SEED') seedSold += Number(entry.amount || 0);
-                                    if (entry.role === 'PRIVATE') privateSold += Number(entry.amount || 0);
+                                    const role = (entry.role || "").toUpperCase();
+                                    const amt = Number(entry.amount || 0);
+                                    if (role.startsWith('SEED')) {
+                                        seedSold += amt;
+                                        polygonRaised += (amt * 0.001); // Seed assumed Polygon for legacy
+                                    }
+                                    if (role.startsWith('PRIVATE')) {
+                                        privateSold += amt;
+                                        polygonRaised += (amt * 0.002); // Private assumed Polygon for legacy
+                                    }
                                 });
                             }
                             totalSold = Number(ethers.formatEther(resSold)) + seedSold + privateSold;
@@ -895,16 +915,29 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                                     usd: Math.max(current.usd, parsedUsd)
                                 });
                             } else if (key) {
-                                allocMap[key].set(Math.random().toString(), { amount: parsedAmount, usd: parsedUsd });
+                                // For entries without txHash, use a unique key to ensure they are counted
+                                allocMap[key].set(`${key}-${Math.random()}`, { amount: parsedAmount, usd: parsedUsd });
                             }
                         };
 
                         if (backendData.salesLog && Array.isArray(backendData.salesLog)) {
-                            backendData.salesLog.forEach(s => addRoleAlloc(s.role, s.txHash, s.amount, s.amountUSD));
+                            backendData.salesLog.forEach(s => {
+                                const r = (s.role || '').toUpperCase();
+                                // Seed, Private, and Public roles are exclusively sourced from the Sales Log
+                                if (r.includes('SEED') || r.includes('PRIVATE') || r.includes('PUBLIC') || r.includes('ICO')) {
+                                    addRoleAlloc(s.role, s.txHash, s.amount, s.amountUSD);
+                                }
+                            });
                         }
                         if (backendData.vestingList && Array.isArray(backendData.vestingList)) {
                             backendData.vestingList.forEach(v => {
-                                if (!v.isRevoked) addRoleAlloc(v.role || v.category, v.txHash, v.amount, v.amountUSD);
+                                if (v.isRevoked) return;
+                                const r = (v.role || v.category || '').toUpperCase();
+                                // Team, Partner, Advisor, and Founder roles are exclusively sourced from Vesting Allocations
+                                if (r.includes('FOUNDER') || r.includes('TEAM') || r.includes('CORE') || 
+                                    r.includes('PARTNER') || r.includes('STRATEGIC') || r.includes('ADVISOR')) {
+                                    addRoleAlloc(v.role || v.category, v.txHash, v.amount, v.amountUSD);
+                                }
                             });
                         }
 
@@ -951,6 +984,9 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                                 tokensSold: publicSold.toString(),
                                 totalSold: totalSold.toString(),
                                 totalRaisedUsd: totalRaised.toString(),
+                                polygonRaisedUsd: polygonRaised,
+                                baseArbRaisedUsd: baseArbRaised,
+                                stableRaisedUsd: stableRaised,
                                 startTime: dynamicStartTime,
                                 softCapStatus: Number(resState) >= 1 ? "Reached" : "Pending",
                                 currentPhase: hasPhases ? currentPhaseLabel : (hasStaged ? "Phase 1 (Staged)" : "Not Initialized"),
@@ -1274,27 +1310,20 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                                 <span>${formatCompact(icoStats.totalRaisedUsd)} / $100M ({hardCapPctLabel}%)</span>
                             </div>
                             
-                            {/* Segmented Bar Container */}
+                            {/* Segmented Bar Container with real multi-chain attribution */}
                             <div className="w-full h-3.5 rounded-full overflow-hidden border border-white/20 bg-black/80 shadow-[inset_0_1px_4px_rgba(0,0,0,0.9)] flex p-[2px]">
-                                {/* Polygon Segment (70%) */}
+                                {/* Polygon Segment (70% Allocation) - Shows POL sales + half of stables as heuristic */}
                                 <div className="h-full w-[70%] bg-purple-950/40 relative overflow-hidden rounded-l-full border-r border-black/80 group">
                                     <div
                                         className="absolute inset-0 bg-gradient-to-r from-purple-900 via-fuchsia-600 to-purple-500 transition-all duration-700 ease-out shadow-[0_0_15px_rgba(168,85,247,0.5)]"
-                                        style={{ width: `${clampPercentage((totalRaisedUsdValue / 70000000) * 100)}%` }}
+                                        style={{ width: `${clampPercentage(((icoStats.polygonRaisedUsd + (icoStats.stableRaisedUsd * 0.5)) / 70000000) * 100)}%` }}
                                     ></div>
                                 </div>
-                                {/* Base Segment (15%) */}
-                                <div className="h-full w-[15%] bg-blue-950/40 relative overflow-hidden border-r border-black/80 group">
+                                {/* Base/Arb Segment (30% Allocation Combined) - Shows ETH sales + half of stables */}
+                                <div className="h-full w-[30%] bg-blue-950/40 relative overflow-hidden rounded-r-full group">
                                     <div
                                         className="absolute inset-0 bg-gradient-to-r from-blue-900 via-blue-600 to-cyan-500 transition-all duration-700 ease-out shadow-[0_0_15px_rgba(59,130,246,0.5)]"
-                                        style={{ width: `${clampPercentage((Math.max(0, totalRaisedUsdValue - 70000000) / 15000000) * 100)}%` }}
-                                    ></div>
-                                </div>
-                                {/* Arbitrum Segment (15%) */}
-                                <div className="h-full w-[15%] bg-sky-950/40 relative overflow-hidden rounded-r-full group">
-                                    <div
-                                        className="absolute inset-0 bg-gradient-to-r from-sky-900 via-sky-500 to-indigo-500 transition-all duration-700 ease-out shadow-[0_0_15px_rgba(14,165,233,0.5)]"
-                                        style={{ width: `${clampPercentage((Math.max(0, totalRaisedUsdValue - 85000000) / 15000000) * 100)}%` }}
+                                        style={{ width: `${clampPercentage(((icoStats.baseArbRaisedUsd + (icoStats.stableRaisedUsd * 0.5)) / 30000000) * 100)}%` }}
                                     ></div>
                                 </div>
                             </div>

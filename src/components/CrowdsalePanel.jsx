@@ -88,6 +88,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
 
 
     const [treasury, setTreasury] = useState({
+        pol: "0.00",
         eth: "0.0000",
         usdt: "0.00",
         usdc: "0.00"
@@ -108,7 +109,8 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
 
     const [globalRaised, setGlobalRaised] = useState({
         seedUsd: 0,
-        privateUsd: 0
+        privateUsd: 0,
+        publicUsd: 0 // New field for database-synced global public sale
     });
     const [isLoadingPhases, setIsLoadingPhases] = useState(false);
 
@@ -128,35 +130,6 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
         }
     }, [nativeTokenSymbol]);
 
-    // Fetch HR / Vesting Stats on mount for Seed/Private allocations
-    useEffect(() => {
-        const fetchVestingStats = async () => {
-            try {
-                const headers = adminKey ? { 'x-admin-key': adminKey } : {};
-                const res = await fetch(`${API_URL}/vesting/list`, { headers });
-                const dbData = await res.json();
-                if (Array.isArray(dbData)) {
-                    let seedEit = 0;
-                    let privateEit = 0;
-                    dbData.forEach(emp => {
-                        const role = (emp.role || "").toLowerCase();
-                        if (role.startsWith("seed")) seedEit += Number(emp.amount || 0);
-                        if (role.startsWith("private")) privateEit += Number(emp.amount || 0);
-                    });
-
-                    // Seed: 1.5B EIT @ $0.001 = $1.5M
-                    // Private: 1.5B EIT @ $0.002 = $3.0M
-                    setGlobalRaised({
-                        seedUsd: seedEit * 0.001,
-                        privateUsd: privateEit * 0.002
-                    });
-                }
-            } catch (e) {
-                console.error("Failed fetching vesting stats for global raised", e);
-            }
-        };
-        fetchVestingStats();
-    }, []);
 
     // DANGER MODAL STATE
     const [dangerModal, setDangerModal] = useState({
@@ -397,31 +370,72 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                 console.warn("Failed to fetch backend data for treasury/phases", e);
             }
 
-            // Calculate Treasury Totals from Logs (Historical Ledger)
-            // We sum amountUSD for stables to show the total funds received
-            const treasuryTotals = { [nativeTokenSymbol]: 0, USDT: 0, USDC: 0 };
-            let logSumUSD = 0;
+            // Calculate Treasury Totals and Global Raised Buckets from Logs (Historical Ledger)
+            // We group by asset type across all chains and categorize by sale role.
+            const treasuryTotals = { POL: 0, ETH: 0, USDT: 0, USDC: 0 };
+            const categorizedRaised = { seed: 0, private: 0, public: 0 };
+            
+            // --- GLOBAL MULTI-CHAIN METRICS ---
+            let globalTotalTokensSoldEIT = 0;
+            let globalTotalRaisedUSD = 0;
+            const globalPhaseUsdMap = {}; // Maps e.g. "Phase 1" to its total USD raised across all chains
+
             if (Array.isArray(salesLog)) {
                 salesLog.forEach(sale => {
-                    const crypto = (sale.crypto || nativeTokenSymbol).toUpperCase();
-                    // Use amountUSD for accurate total value tracking
-                    const amount = Number(sale.amountUSD || 0); 
+                    const crypto = (sale.crypto || "ETH").toUpperCase();
+                    const role = (sale.role || "").toUpperCase();
+                    const phaseName = sale.phase || "";
                     
-                    if (treasuryTotals.hasOwnProperty(crypto)) {
-                        treasuryTotals[crypto] += amount;
-                        logSumUSD += amount;
-                    } else if (crypto === "ETH" || crypto === "POL") {
-                        // Map native alternatives (ETH/POL) to the current native bucket
-                        treasuryTotals[nativeTokenSymbol] += amount;
-                        logSumUSD += amount;
+                    // 1. Determine local USD value for this record
+                    let recordUsd = Number(sale.amountUSD || 0);
+                    if (recordUsd === 0 && sale.amount > 0) {
+                        const price = Number(sale.eitPrice || (role.startsWith("SEED") ? 0.001 : role.startsWith("PRIVATE") ? 0.002 : 0.015));
+                        recordUsd = Number(sale.amount) * price;
+                    }
+
+                    globalTotalTokensSoldEIT += Number(sale.amount || 0);
+                    globalTotalRaisedUSD += recordUsd;
+
+                    // Aggregate Phase-specific USD directly mapping to UI phases
+                    if (phaseName && phaseName.toLowerCase().startsWith("phase")) {
+                        globalPhaseUsdMap[phaseName] = (globalPhaseUsdMap[phaseName] || 0) + recordUsd;
+                    }
+
+                    // 2. Aggregate Treasury (USD Value per Asset across all chains)
+                    if (crypto === "POL" || crypto === "MATIC") {
+                        treasuryTotals.POL += recordUsd;
+                    } else if (crypto === "ETH") {
+                        treasuryTotals.ETH += recordUsd;
+                    } else if (crypto === "USDT") {
+                        treasuryTotals.USDT += recordUsd;
+                    } else if (crypto === "USDC") {
+                        treasuryTotals.USDC += recordUsd;
+                    }
+
+                    // 3. Categorize into Global Raised Buckets
+                    if (role.startsWith("SEED")) {
+                        categorizedRaised.seed += recordUsd;
+                    } else if (role.startsWith("PRIVATE")) {
+                        categorizedRaised.private += recordUsd;
+                    } else {
+                        // Default to Public if not Seed/Private
+                        categorizedRaised.public += recordUsd;
                     }
                 });
             }
 
             setTreasury({
-                eth: treasuryTotals[nativeTokenSymbol].toFixed(4), 
+                pol: treasuryTotals.POL.toFixed(2),
+                eth: treasuryTotals.ETH.toFixed(4), 
                 usdt: treasuryTotals.USDT.toFixed(2),
                 usdc: treasuryTotals.USDC.toFixed(2)
+            });
+
+            // Sync Global Raised with categorized results (Avoids double-counting)
+            setGlobalRaised({
+                seedUsd: categorizedRaised.seed,
+                privateUsd: categorizedRaised.private,
+                publicUsd: categorizedRaised.public
             });
 
             // 2. Fetch Oracle details and Phase iteration in a SECOND multicall batch
@@ -564,14 +578,26 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                 const phaseLabel = `Phase ${i + 1}`;
                 const startTime = phaseStarts[phaseLabel] ? new Date(phaseStarts[phaseLabel]).getTime() / 1000 : 0;
 
-                console.log(`[Phase Sync] Found Phase ${i}: Target=${targetUSD}, Raised=${pRaisedUSD}, Price=${priceUSD}`);
+                // --- GLOBAL OVERRIDE ---
+                // Prefer global backend phase sum; fallback to native contract sum if 0
+                const globalPhaseRaisedUSD = globalPhaseUsdMap[phaseLabel] || 0;
+                const displayRaisedUSD = globalPhaseRaisedUSD > 0 
+                    ? globalPhaseRaisedUSD 
+                    : Number(ethers.formatUnits(pRaisedUSD, 18));
+                
+                // Recalculate tokens sold for this phase using the exact global USD amount
+                const displayTokensSold = priceUSD > 0n 
+                    ? (displayRaisedUSD / Number(ethers.formatUnits(priceUSD, 18)))
+                    : 0;
+
+                console.log(`[Phase Sync ${phaseLabel}] Local: $${ethers.formatUnits(pRaisedUSD, 18)} | Global: $${displayRaisedUSD}`);
 
                 fetchedPhases.push({
                     id: i,
                     targetUSD: ethers.formatUnits(targetUSD, 18),
                     priceUSD: ethers.formatUnits(priceUSD, 18),
-                    amountRaised: ethers.formatUnits(pRaisedUSD, 18),
-                    tokensSold: ethers.formatUnits(phaseTokensSold, 18),
+                    amountRaised: displayRaisedUSD.toString(), // <-- Multi-chain global synced
+                    tokensSold: displayTokensSold.toString(),
                     tokensTarget: ethers.formatUnits(phaseTokensTarget, 18),
                     isComplete,
                     startTime,
@@ -579,9 +605,17 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                 });
             }
 
-            // If global totals are 0 but phases have data, use the sums
-            const finalTotalRaised = totalRaisedUSD > 0n ? totalRaisedUSD : calculatedTotalRaisedUSD;
-            const finalTotalTokensSold = totalTokensSold > 0n ? totalTokensSold : calculatedTotalTokensSold;
+            // --- FINAL GLOBAL AGGREGATION OVERRIDES ---
+            // If the global Multi-Chain metric has data, it wins. Otherwise, use contract logic.
+            const contractTotalRaised = totalRaisedUSD > 0n ? totalRaisedUSD : calculatedTotalRaisedUSD;
+            const finalTotalRaised = globalTotalRaisedUSD > 0 
+                ? ethers.parseUnits(globalTotalRaisedUSD.toFixed(18), 18)
+                : contractTotalRaised;
+
+            const contractTotalTokens = totalTokensSold > 0n ? totalTokensSold : calculatedTotalTokensSold;
+            const finalTotalTokensSold = globalTotalTokensSoldEIT > 0 
+                ? ethers.parseUnits(globalTotalTokensSoldEIT.toFixed(18), 18)
+                : contractTotalTokens;
 
             setSaleData(prev => ({
                 ...prev,
@@ -602,16 +636,17 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
             // and compare it against the treasury breakdown.
             try {
                 const finalTruthUSD = parseFloat(ethers.formatUnits(finalTotalRaised, 18)) || 0;
-                const breakdownSum = treasuryTotals[nativeTokenSymbol] + treasuryTotals.USDT + treasuryTotals.USDC;
+                const breakdownSum = treasuryTotals.POL + treasuryTotals.ETH + treasuryTotals.USDT + treasuryTotals.USDC;
                 const ledgerGap = finalTruthUSD - breakdownSum;
 
                 if (ledgerGap > 0.01) {
-                    console.warn(`[Final Sync] Harmonizing $${ledgerGap.toLocaleString()} gap. Global Truth: $${finalTruthUSD}, Breakdown: $${breakdownSum}`);
+                    console.warn(`[Final Sync] Harmonized gap of $${ledgerGap.toLocaleString()}. Source totals: POL=$${treasuryTotals.POL}, ETH=$${treasuryTotals.ETH}, USDT=$${treasuryTotals.USDT}, USDC=$${treasuryTotals.USDC}`);
+                    // Apply any remaining residue to our biggest stable bucket to keep global Raised consistent
                     treasuryTotals.USDT += ledgerGap;
                     
-                    // Update state again with the harmonized totals
                     setTreasury({
-                        eth: treasuryTotals[nativeTokenSymbol].toFixed(4),
+                        pol: treasuryTotals.POL.toFixed(2),
+                        eth: treasuryTotals.ETH.toFixed(4),
                         usdt: treasuryTotals.USDT.toFixed(2),
                         usdc: treasuryTotals.USDC.toFixed(2)
                     });
@@ -1154,7 +1189,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                             <Globe className="text-accent-gold opacity-50" size={20} />
                         </div>
                         <div className="text-3xl font-display font-bold text-white mb-2 tracking-tight">
-                            ${((globalRaised.seedUsd || 0) + (globalRaised.privateUsd || 0) + Number(saleData.totalRaisedUSD || 0)).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                            ${((globalRaised.seedUsd || 0) + (globalRaised.privateUsd || 0) + (globalRaised.publicUsd || 0)).toLocaleString(undefined, { maximumFractionDigits: 0 })}
                         </div>
                     </div>
 
@@ -1169,7 +1204,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                         </div>
                         <div className="flex justify-between text-gray-400 items-center">
                             <span className="uppercase tracking-widest font-bold text-accent-blue">Public Sale</span>
-                            <span className="text-accent-blue font-bold">${Number(saleData.totalRaisedUSD || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+                            <span className="text-accent-blue font-bold">${(globalRaised.publicUsd || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
                         </div>
                     </div>
                 </div>
@@ -1351,8 +1386,8 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
 
                     <div className="mb-3 pb-3 border-b border-white/10 flex justify-between">
                         <div className="flex flex-col">
-                            <span className="text-xs font-bold text-white">${Number(saleData.totalRaisedUSD).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
-                            <span className="text-[8px] text-gray-500 font-bold uppercase tracking-widest">Total Raised</span>
+                            <span className="text-xs font-bold text-white">${((globalRaised.seedUsd || 0) + (globalRaised.privateUsd || 0) + (globalRaised.publicUsd || 0)).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+                            <span className="text-[8px] text-gray-500 font-bold uppercase tracking-widest">Total Raised (Global)</span>
                         </div>
                         <div className="flex flex-col text-right">
                             <span className="text-xs font-bold text-accent-blue">{Number(saleData.totalTokensSold).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
@@ -1361,55 +1396,91 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                     </div>
 
                     <div className="flex flex-col gap-2.5">
-                        {/* Native Token Row (POL or ETH) */}
+                        {/* POL Row */}
                         <div className="flex items-center justify-between">
                             <div className="flex items-center gap-2">
-                                <Activity className={nativeTokenSymbol === 'POL' ? 'text-purple-400' : 'text-blue-400'} size={16} />
-                                <span className="text-[11px] text-gray-400 font-bold uppercase tracking-widest">{nativeTokenSymbol}</span>
+                                <div className="w-5 h-5 flex items-center justify-center relative">
+                                    <Activity className="absolute inset-0 text-purple-900/20 w-full h-full" />
+                                    <img
+                                        src="https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/svg/color/matic.svg"
+                                        alt=""
+                                        className="w-5 h-5 object-contain relative z-10"
+                                        onError={(e) => { e.target.style.opacity = '0'; }}
+                                    />
+                                </div>
+                                <span className="text-[11px] text-purple-400 font-bold uppercase tracking-widest">POL</span>
                             </div>
                             <span 
-                                className="text-base font-bold text-white font-mono"
-                                title={Number(treasury.eth).toFixed(6)}
+                                className="text-sm font-bold text-white font-mono"
+                                title={`$${Number(treasury.pol).toLocaleString()}`}
                             >
-                                {Number(treasury.eth).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 4 })}
+                                ${Number(treasury.pol).toLocaleString()}
+                            </span>
+                        </div>
+
+                        {/* ETH Row */}
+                        <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2">
+                                <div className="w-5 h-5 flex items-center justify-center relative">
+                                    <Activity className="absolute inset-0 text-blue-900/20 w-full h-full" />
+                                    <img
+                                        src="https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/svg/color/eth.svg"
+                                        alt=""
+                                        className="w-5 h-5 object-contain relative z-10"
+                                        onError={(e) => { e.target.style.opacity = '0'; }}
+                                    />
+                                </div>
+                                <span className="text-[11px] text-blue-400 font-bold uppercase tracking-widest">ETH</span>
+                            </div>
+                            <span 
+                                className="text-sm font-bold text-white font-mono"
+                                title={`$${Number(treasury.eth).toLocaleString()}`}
+                            >
+                                ${Number(treasury.eth).toLocaleString()}
                             </span>
                         </div>
 
                         {/* USDT Row */}
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between border-t border-white/5 pt-2">
                             <div className="flex items-center gap-2">
-                                <img
-                                    src="https://cryptologos.cc/logos/tether-usdt-logo.svg"
-                                    alt=""
-                                    className="w-5 h-5 object-contain"
-                                    onError={(e) => { e.target.style.display = 'none'; }}
-                                />
+                                <div className="w-5 h-5 flex items-center justify-center relative">
+                                    <DollarSign className="absolute inset-0 text-green-900/20 w-full h-full" />
+                                    <img
+                                        src="https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/svg/color/usdt.svg"
+                                        alt=""
+                                        className="w-5 h-5 object-contain relative z-10"
+                                        onError={(e) => { e.target.style.opacity = '0'; }}
+                                    />
+                                </div>
                                 <span className="text-[11px] text-green-400 font-bold uppercase tracking-widest">USDT</span>
                             </div>
                             <span
                                 className="text-sm font-bold text-white font-mono tracking-tighter"
-                                title={Number(treasury.usdt).toLocaleString()}
+                                title={`$${Number(treasury.usdt).toLocaleString()}`}
                             >
-                                {Number(treasury.usdt).toLocaleString()}
+                                ${Number(treasury.usdt).toLocaleString()}
                             </span>
                         </div>
 
                         {/* USDC Row */}
                         <div className="flex items-center justify-between">
                             <div className="flex items-center gap-2">
-                                <img
-                                    src="https://cryptologos.cc/logos/usd-coin-usdc-logo.svg"
-                                    alt=""
-                                    className="w-5 h-5 object-contain"
-                                    onError={(e) => { e.target.style.display = 'none'; }}
-                                />
+                                <div className="w-5 h-5 flex items-center justify-center relative">
+                                    <DollarSign className="absolute inset-0 text-blue-900/20 w-full h-full" />
+                                    <img
+                                        src="https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/svg/color/usdc.svg"
+                                        alt=""
+                                        className="w-5 h-5 object-contain relative z-10"
+                                        onError={(e) => { e.target.style.opacity = '0'; }}
+                                    />
+                                </div>
                                 <span className="text-[11px] text-accent-blue font-bold uppercase tracking-widest">USDC</span>
                             </div>
                             <span
                                 className="text-sm font-bold text-white font-mono tracking-tighter"
-                                title={Number(treasury.usdc).toLocaleString()}
+                                title={`$${Number(treasury.usdc).toLocaleString()}`}
                             >
-                                {Number(treasury.usdc).toLocaleString()}
+                                ${Number(treasury.usdc).toLocaleString()}
                             </span>
                         </div>
                     </div>

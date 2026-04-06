@@ -56,38 +56,33 @@ const InvestorPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
     const fetchInvestors = async () => {
         try {
             setIsProcessing(true);
-            const provider = signer.provider || new ethers.BrowserProvider(window.ethereum);
             
-            const crdAddr = addresses?.CROWDSALE && typeof addresses.CROWDSALE === 'string' && addresses.CROWDSALE.startsWith('0x') ? addresses.CROWDSALE : ethers.ZeroAddress;
-            const vaultAddr = addresses?.VESTING_VAULT && typeof addresses.VESTING_VAULT === 'string' && addresses.VESTING_VAULT.startsWith('0x') ? addresses.VESTING_VAULT : ethers.ZeroAddress;
-
-            const contract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, provider);
-            const vaultContract = new ethers.Contract(vaultAddr, VaultABI.abi, provider);
-
-            // Fetch all data sources
+            // Only fetch from Backend APIs (No Blockchain Event Scanning)
             const headers = adminKey ? { 'x-admin-key': adminKey } : {};
-            const [events, vestingRes, salesRes] = await Promise.all([
-                contract.queryFilter(contract.filters.TokensPurchased()),
-                fetch(`${API_URL}/vesting/list`, { headers }),
-                fetch(`${API_URL}/sales/log`, { headers })
+            const [vestingRes, salesRes] = await Promise.all([
+                fetch(`${API_URL}/vesting/list`, { headers }).catch(() => ({ ok: false })),
+                fetch(`${API_URL}/sales/log`, { headers }).catch(() => ({ ok: false }))
             ]);
 
-            const crowdsaleAddresses = [...new Set(events.map(e => (e.args.buyer || e.args.beneficiary || "").toLowerCase()))].filter(Boolean);
-            
             let vestingData = [];
-            if (vestingRes.ok) vestingData = await vestingRes.json();
+            if (vestingRes.ok) {
+                const vJson = await vestingRes.json();
+                vestingData = Array.isArray(vJson) ? vJson : (vJson.data || []);
+            }
 
             let salesLog = [];
-            if (salesRes.ok) salesLog = await salesRes.json();
+            if (salesRes.ok) {
+                const sJson = await salesRes.json();
+                salesLog = Array.isArray(sJson) ? sJson : (sJson.data || []);
+            }
 
             const vestingMap = {};
             vestingData.forEach(v => {
                 if (v.address) vestingMap[v.address.toLowerCase()] = v;
             });
 
-            // Unified set of all investor addresses
+            // Unified set of addresses based only on Sales and Vesting database
             const allAddresses = [...new Set([
-                ...crowdsaleAddresses, 
                 ...vestingData.map(v => v.address?.toLowerCase()).filter(Boolean),
                 ...salesLog.map(s => s.address?.toLowerCase()).filter(Boolean)
             ])];
@@ -96,68 +91,48 @@ const InvestorPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
 
             for (const addrLower of allAddresses) {
                 try {
-                    // Normalize address
-                    const originalAddr = vestingMap[addrLower]?.address || 
-                                       salesLog.find(s => s.address?.toLowerCase() === addrLower)?.address ||
-                                       events.find(e => (e.args.buyer || e.args.beneficiary || "").toLowerCase() === addrLower)?.args.buyer || 
-                                       events.find(e => (e.args.buyer || e.args.beneficiary || "").toLowerCase() === addrLower)?.args.beneficiary;
+                    // Extract record details from Sales or Vesting map
+                    const sRecord = salesLog.find(s => s.address?.toLowerCase() === addrLower);
+                    const vRecord = vestingMap[addrLower];
                     
+                    const originalAddr = vRecord?.address || sRecord?.address;
                     if (!originalAddr) continue;
 
                     let roleStr = "Public";
-                    if (vestingMap[addrLower]) {
-                        const vData = vestingMap[addrLower];
-                        roleStr = getRoleDetails(vData.role).name;
+                    if (vRecord) {
+                        roleStr = getRoleDetails(vRecord.role).name;
+                    } else if (sRecord) {
+                        const r = String(sRecord.role || '').toUpperCase();
+                        if (r === 'SEED') roleStr = 'Seed Investor';
+                        else if (r === 'PRIVATE') roleStr = 'Private Investor';
+                        else roleStr = sRecord.role || 'Public';
                     }
 
-                    // Fetch contributions from contract as fallback (Only for Seed/Private or if DB lacks detail)
-                    let eth = 0n;
-                    let stable = 0n;
-                    if (roleStr === 'Seed' || roleStr === 'Private') {
-                        [eth, stable] = await Promise.all([
-                            contract.ethContributed(originalAddr).catch(() => 0n),
-                            contract.stableContributed(originalAddr).catch(() => 0n)
-                        ]);
-                    }
-
-                    // Sum up all sources for this wallet
-                    const blockchainTokens = events
-                        .filter(e => (e.args.buyer || e.args.beneficiary || "").toLowerCase() === addrLower)
-                        .reduce((acc, e) => acc + parseFloat(ethers.formatEther(e.args.tokenAmount)), 0);
-
+                    // Combined token calculation from database sources
                     const dbSales = salesLog.filter(s => s.address?.toLowerCase() === addrLower);
-                    // Exclude vesting-sourced entries (id prefixed "vest-") to avoid double-counting
-                    // when we also add the vesting vault amount below.
-                    const hasVesting = !!vestingMap[addrLower];
-                    const nonVestingSales = hasVesting ? dbSales.filter(s => !String(s.id).startsWith('vest-')) : dbSales;
-                    const dbTokens = nonVestingSales.reduce((acc, s) => acc + Number(s.amount || 0), 0);
-                    const dbUSD = nonVestingSales.reduce((acc, s) => acc + Number(s.amountUSD || 0), 0);
-
-                    let claimableText = (blockchainTokens > 0 || dbTokens > 0) ? "Yes" : "-";
-                    let totalTokens = Math.max(blockchainTokens, dbTokens); // Use the higher of blockchain or DB as source of truth for total
+                    const isVesting = !!vRecord;
                     
-                    // Add vesting amounts if applicable
-                    if (vestingMap[addrLower]) {
-                        const vData = vestingMap[addrLower];
-                        try {
-                            const schedule = await vaultContract.vestingSchedules(originalAddr).catch(() => null);
-                            const vaultAmount = schedule ? Number(ethers.formatEther(schedule.totalAmount || schedule[2] || 0)) : Number(vData.amount || 0);
-                            totalTokens += vaultAmount;
-
-                            const details = getRoleDetails(vData.role);
-                            claimableText = `Cliff: ${details.cliff}, Vesting: ${details.vest}`;
-                        } catch (e) {
-                            totalTokens += Number(vData.amount || 0);
-                        }
+                    // Exclude vesting-sourced entries in sales log to avoid double counting
+                    const nonVestingSalesTokens = dbSales
+                        .filter(s => !String(s.id).startsWith('vest-'))
+                        .reduce((acc, s) => acc + Number(s.amount || 0), 0);
+                    
+                    let totalTokens = nonVestingSalesTokens;
+                    let claimableText = totalTokens > 0 ? "Yes" : "-";
+                    
+                    if (vRecord) {
+                        totalTokens += Number(vRecord.amount || 0);
+                        const details = getRoleDetails(vRecord.role);
+                        claimableText = `Cliff: ${details.cliff}, Vesting: ${details.vest}`;
                     }
 
                     investorData.push({
                         address: originalAddr,
-                        name: vestingMap[addrLower]?.name || salesLog.find(s => s.address?.toLowerCase() === addrLower)?.userName || "",
+                        name: vRecord?.name || sRecord?.userName || "",
                         role: roleStr,
                         allocation: totalTokens,
-                        unlocked: 0, // Simplified for now
-                        crypto: vestingMap[addrLower]?.crypto || (dbSales[0]?.crypto) || (Number(ethers.formatEther(eth)) > 0 ? "ETH" : (Number(ethers.formatUnits(stable, 6)) > 0 ? "USDT" : "-")),
+                        unlocked: 0,
+                        crypto: vRecord?.crypto || sRecord?.crypto || "-",
                         claimableText: claimableText
                     });
                 } catch (e) {
@@ -165,6 +140,7 @@ const InvestorPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 }
             }
 
+            // Filter for report metrics: ONLY Seed and Private as requested
             const filteredData = investorData.filter(inv => 
                 inv.role === 'Seed Investor' || inv.role === 'Private Investor'
             );
@@ -174,14 +150,13 @@ const InvestorPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
             const privateInvestors = filteredData.filter(inv => inv.role === 'Private Investor');
             const topHolder = filteredData.length > 0 ? filteredData[0] : null;
 
-            // Calculate Total Raised USD ONLY for Seed and Private
+            // Metrics derived from Database roles
             const totalRaisedUSD = filteredData.reduce((sum, inv) => {
                 const price = inv.role === 'Seed Investor' ? 0.001 : 0.002;
                 return sum + (inv.allocation * price);
             }, 0);
 
-            // Revised Concentration calculation (Top 5 of Seed/Private investors)
-            const INVESTOR_POOL = 3000000000; // 3B Allocated for Seed/Private
+            const INVESTOR_POOL = 3000000000; 
             const topNAlloc = filteredData.slice(0, 5).reduce((sum, inv) => sum + inv.allocation, 0);
             const concentrationValue = (topNAlloc / INVESTOR_POOL) * 100;
 
@@ -197,11 +172,11 @@ const InvestorPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 concentrationLabel: 'Top 5 Concentration'
             });
 
-            setStatus("✅ Investor Data Loaded");
+            if (setStatus) setStatus(""); 
         } catch (error) {
             console.error(error);
-            if (showNotification) showNotification("Failed to synchronize investor registry.", "danger");
-            setStatus("❌ Sync Failed");
+            if (showNotification) showNotification("Failed to load investor registry from database.", "danger");
+            if (setStatus) setStatus("❌ Data Load Failed");
         } finally {
             setIsProcessing(false);
         }

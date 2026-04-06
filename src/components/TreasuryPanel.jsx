@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Landmark, ArrowUpRight, DollarSign, Wallet, RefreshCw, AlertTriangle, X, History, ExternalLink, LifeBuoy } from 'lucide-react';
+import { Landmark, ArrowUpRight, DollarSign, Wallet, RefreshCw, AlertTriangle, X, History, ExternalLink, LifeBuoy, ShieldAlert } from 'lucide-react';
 import { ethers } from 'ethers';
 import { multicall3, MULTICALL3_ADDRESS } from '../utils/multicall';
 import { logAdminActivity } from '../utils/logger';
@@ -7,14 +7,62 @@ import CrowdsaleABI from '../EITCrowdsale.json';
 import DistributorABI from '../EITDistributor.json';
 import SafeProposalModal from './SafeProposalModal';
 import { createSafeProposal, getSafeExecutionLabel, isSafeControlledMode } from '../utils/safeExecution';
-
+import TokenABI from '../EnsureInsuredToken.json';
+import { getChainConfig, getEthereumProvider } from '../multichain-config';
 const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProcessing, adminKey, showNotification }) => {
+    const [nativeTokenSymbol, setNativeTokenSymbol] = useState("Asset");
+
+    useEffect(() => {
+        const detect = async () => {
+            if (signer?.provider) {
+                try {
+                    const network = await signer.provider.getNetwork();
+                    setNativeTokenSymbol(getChainConfig(Number(network.chainId)).nativeToken);
+                    return;
+                } catch (e) {}
+            }
+            const eth = getEthereumProvider();
+            if (eth) {
+                try {
+                    const hexId = await eth.request({ method: 'eth_chainId' });
+                    setNativeTokenSymbol(getChainConfig(Number(hexId)).nativeToken);
+                } catch (e) {}
+            }
+        };
+        detect();
+    }, [signer]);
+
     // State for Emergency Withdraw
     const [emergencyTokenAddress, setEmergencyTokenAddress] = useState("");
     const [emergencyAmount, setEmergencyAmount] = useState("");
     const [transferAmount, setTransferAmount] = useState("");
     const [transferRecipient, setTransferRecipient] = useState("");
     const [transferToken, setTransferToken] = useState("");
+
+    // State for Bucket Refill
+    const [refillTargetChain, setRefillTargetChain] = useState(""); // "Base" or "Arbitrum"
+    const [refillAmount, setRefillAmount] = useState("");
+    const [refillQuote, setRefillQuote] = useState(null);
+    const [isQuoting, setIsQuoting] = useState(false);
+    const [refillError, setRefillError] = useState("");
+    
+    const CHAIN_EIDS = {
+        "Base": 40245,
+        "Arbitrum": 40231
+    };
+
+    const TARGET_CROWDSALES = {
+        "Base": "0xdCBFd70a8bB2Eb3Ed4F4b7133d3b822b5793F53B",
+        "Arbitrum": "0xdCBFd70a8bB2Eb3Ed4F4b7133d3b822b5793F53B"
+    };
+
+    // LayerZero V2 extraOptions — built to match OptionsBuilder.addExecutorLzReceiveOption(250000, 0)
+    // Format: TYPE_3(0003) + WorkerID(01) + SubOptionLen(0011=17) + LzReceive(01) + uint128 gas
+    const buildLzOptions = (gasLimit = 250000) => {
+        const gasHex = BigInt(gasLimit).toString(16).padStart(32, '0'); // uint128
+        return '0x0003' + '01' + '0011' + '01' + gasHex;
+    };
+    const LZ_OPTIONS = buildLzOptions(250000); // 250k gas limit
 
     // Modal State
     const [modalConfig, setModalConfig] = useState({
@@ -306,6 +354,142 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
         });
     };
 
+    const getRefillQuote = async () => {
+        if (!signer || !refillTargetChain || !refillAmount) return;
+        setIsQuoting(true);
+        setRefillError("");
+        setRefillQuote(null);
+        setStatus("Fetching LayerZero Quote...");
+        try {
+            const tokenAddress = addresses.EIT;
+            if (!tokenAddress || tokenAddress === ethers.ZeroAddress) throw new Error("EIT token address not configured");
+            const tokenContract = new ethers.Contract(tokenAddress, TokenABI.abi, signer);
+            const dstEid = CHAIN_EIDS[refillTargetChain];
+            const toAddressBytes32 = ethers.zeroPadValue(TARGET_CROWDSALES[refillTargetChain], 32);
+            const sanitizedAmount = refillAmount.toString().replace(/,/g, '');
+            if (!sanitizedAmount || isNaN(sanitizedAmount) || parseFloat(sanitizedAmount) <= 0) throw new Error("Invalid EIT amount");
+            const amount = ethers.parseEther(sanitizedAmount);
+
+            const sendParam = {
+                dstEid,
+                to: toAddressBytes32,
+                amountLD: amount,
+                minAmountLD: amount, // No slippage for simple refill
+                extraOptions: LZ_OPTIONS,
+                composeMsg: "0x",
+                oftCmd: "0x"
+            };
+
+            console.log("[Bucket Refill] quoteSend params:", { dstEid, to: TARGET_CROWDSALES[refillTargetChain], amount: sanitizedAmount, options: LZ_OPTIONS });
+            const result = await tokenContract.quoteSend(sendParam, false);
+            const nativeFee = result.nativeFee ?? result[0];
+            console.log("[Bucket Refill] Quote result:", { nativeFee: nativeFee.toString() });
+            setRefillQuote(nativeFee);
+            setStatus(`Quote fetched: ${ethers.formatEther(nativeFee)} POL required`);
+        } catch (error) {
+            console.error("Quoting Error:", error);
+            const msg = error.reason || error.shortMessage || error.message || "Unknown error";
+            setRefillError(msg);
+            setStatus("Quoting Failed: " + msg);
+            if (showNotification) showNotification(`❌ Quote failed: ${msg}`, "danger");
+        } finally {
+            setIsQuoting(false);
+        }
+    };
+
+    const handleRefill = async () => {
+        if (!signer || !refillTargetChain || !refillAmount || !refillQuote) {
+            return showNotification("⚠️ Please fetch a quote first.", "warning");
+        }
+
+        const dstEid = CHAIN_EIDS[refillTargetChain];
+        const targetCrowdsale = TARGET_CROWDSALES[refillTargetChain];
+        const toAddressBytes32 = ethers.zeroPadValue(targetCrowdsale, 32);
+        const amount = ethers.parseEther(refillAmount);
+
+        const sendParam = {
+            dstEid,
+            to: toAddressBytes32,
+            amountLD: amount,
+            minAmountLD: amount,
+            extraOptions: LZ_OPTIONS,
+            composeMsg: "0x",
+            oftCmd: "0x"
+        };
+
+        const msgFee = {
+            nativeFee: refillQuote,
+            lzTokenFee: 0n
+        };
+
+        if (safeMode) {
+            queueSafeProposal(
+                `Cross-Chain Refill (${refillTargetChain})`,
+                [
+                    createSafeProposal({
+                        title: `Refill ${refillTargetChain} Bucket`,
+                        summary: `Move ${refillAmount} EIT from Polygon to ${refillTargetChain} Crowdsale Bucket via LayerZero.`,
+                        target: addresses.EIT,
+                        abi: TokenABI.abi,
+                        method: "send",
+                        args: [sendParam, msgFee, treasurySafeAddress || await signer.getAddress()],
+                        value: refillQuote,
+                        safeAddress: adminSafeAddress,
+                        safeLabel: "Admin Safe",
+                    })
+                ],
+                `Prepared Safe proposal to refill ${refillTargetChain} bucket with ${refillAmount} EIT`
+            );
+            return;
+        }
+
+        setStatus(`Initiating ${refillTargetChain} Refill...`);
+        try {
+            const tokenContract = new ethers.Contract(addresses.EIT, TokenABI.abi, signer);
+            const tx = await tokenContract.send(
+                sendParam,
+                msgFee,
+                await signer.getAddress(),
+                { value: refillQuote }
+            );
+
+            setStatus(`Refill submitted... Hash: ${tx.hash.substring(0, 10)}...`);
+            const receipt = await tx.wait();
+
+            if (receipt.status === 1) {
+                setStatus(`${refillTargetChain} Refill successful`);
+                setWithdrawalHistory(prev => [{
+                    id: `refill-${Date.now()}`,
+                    date: new Date().toLocaleString(),
+                    initiatedBy: "Admin",
+                    type: "Cross-Chain Refill",
+                    asset: `EIT (${refillTargetChain})`,
+                    amount: refillAmount,
+                    recipient: `${refillTargetChain} Crowdsale`,
+                    txHash: tx.hash,
+                    status: "Confirmed"
+                }, ...prev]);
+
+                await logAdminActivity(
+                    await signer.getAddress(),
+                    "TREASURY_REFILL_BUCKET",
+                    `Refilled ${refillTargetChain} bucket with ${refillAmount} EIT`,
+                    "CRITICAL",
+                    tx.hash,
+                    null, null,
+                    adminKey
+                );
+
+                if (showNotification) showNotification(`✅ ${refillTargetChain} Bucket Refill initiated.`, "success");
+                setRefillAmount("");
+                setRefillQuote(null);
+            }
+        } catch (error) {
+            console.error(error);
+            setStatus("Refill Error: " + (error.reason || error.message));
+        }
+    };
+
     const handleTreasuryTransfer = () => {
         if (!signer) return showNotification("❌ Wallet not connected.", "danger");
         
@@ -560,9 +744,9 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                             <div className="p-2 bg-green-500/10 rounded-lg text-green-400">
                                 <Wallet size={20} />
                             </div>
-                            <h4 className="text-lg font-semibold text-white">Withdraw Unsold EIT</h4>
+                            <h4 className="text-lg font-semibold text-white">Withdraw Unsold EIT <span className="text-xs text-green-500 bg-green-500/20 px-2 py-1 rounded ml-2 uppercase">{nativeTokenSymbol} Net</span></h4>
                         </div>
-                        <p className="text-xs text-gray-400 mb-6">Extracts all remaining unsold EIT inventory from the Crowdsale contract to the configured treasury safe. <span className="text-red-400">Can only be called after ICO ends.</span></p>
+                        <p className="text-xs text-gray-400 mb-6">Extracts all remaining unsold EIT inventory from the <strong>connected network's</strong> Crowdsale contract to the configured treasury safe. <span className="text-red-400">Can only be called after ICO ends.</span></p>
                     </div>
                     <button
                         onClick={handleWithdrawUnsoldEIT}
@@ -573,44 +757,54 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 </div>
 
                 {/* EMERGENCY WITHDRAWAL CARD */}
-                <div className="glass-card p-6 flex flex-col justify-between group hover:shadow-[0_0_20px_rgba(239,68,68,0.15)] transition-all duration-300">
+                <div className={`glass-card p-6 flex flex-col justify-between transition-all duration-300 ${(!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress) ? 'opacity-50 grayscale' : 'group hover:shadow-[0_0_20px_rgba(239,68,68,0.15)]'}`}>
                     <div>
                         <div className="flex items-center gap-2 mb-4">
-                            <div className="p-2 bg-red-500/10 rounded-lg text-red-500">
+                            <div className={`p-2 rounded-lg ${(!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress) ? 'bg-gray-500/10 text-gray-500' : 'bg-red-500/10 text-red-500'}`}>
                                 <LifeBuoy size={20} />
                             </div>
                             <h4 className="text-lg font-semibold text-white">Emergency Withdraw</h4>
                         </div>
-                        <p className="text-xs text-gray-400 mb-6">Rescues stuck ERC-20 tokens sent accidentally to the `EITDistributor` rewards contract. In production this should follow the treasury-safe ownership model.</p>
+                        {(!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress) ? (
+                            <div className="bg-red-900/20 border border-red-500/30 p-3 rounded-lg text-xs tracking-wide text-red-400">
+                                <ShieldAlert size={14} className="inline mr-1" />
+                                <strong>Unavailable on L2:</strong> The EIT Distributor contract only exists on the Polygon canonical network.
+                            </div>
+                        ) : (
+                            <>
+                                <p className="text-xs text-gray-400 mb-6">Rescues stuck ERC-20 tokens sent accidentally to the `EITDistributor` rewards contract. In production this should follow the treasury-safe ownership model.</p>
 
-                        <div className="space-y-3">
-                            <div>
-                                <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Stuck Token Address</label>
-                                <input
-                                    type="text"
-                                    className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-xs focus:border-red-500/50 focus:outline-none transition-colors"
-                                    placeholder="0x..."
-                                    value={emergencyTokenAddress}
-                                    onChange={(e) => setEmergencyTokenAddress(e.target.value)}
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Amount to Rescue</label>
-                                <input
-                                    type="text"
-                                    className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-sm focus:border-red-500/50 focus:outline-none transition-colors"
-                                    placeholder="e.g. 100,000"
-                                    value={emergencyAmount}
-                                    onChange={(e) => setEmergencyAmount(e.target.value)}
-                                />
-                            </div>
-                        </div>
+                                <div className="space-y-3">
+                                    <div>
+                                        <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Stuck Token Address</label>
+                                        <input
+                                            type="text"
+                                            className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-xs focus:border-red-500/50 focus:outline-none transition-colors"
+                                            placeholder="0x..."
+                                            value={emergencyTokenAddress}
+                                            onChange={(e) => setEmergencyTokenAddress(e.target.value)}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Amount to Rescue</label>
+                                        <input
+                                            type="text"
+                                            className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-sm focus:border-red-500/50 focus:outline-none transition-colors"
+                                            placeholder="e.g. 100,000"
+                                            value={emergencyAmount}
+                                            onChange={(e) => setEmergencyAmount(e.target.value)}
+                                        />
+                                    </div>
+                                </div>
+                            </>
+                        )}
                     </div>
                     <button
                         onClick={handleEmergencyWithdraw}
-                        className="mt-6 w-full bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white border border-red-500/30 p-2.5 rounded-lg flex justify-center items-center gap-2 transition-all duration-300 font-bold text-sm"
+                        disabled={!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress}
+                        className={`mt-6 w-full p-2.5 rounded-lg flex justify-center items-center gap-2 transition-all duration-300 font-bold text-sm ${(!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress) ? 'bg-gray-800 text-gray-600 cursor-not-allowed' : 'bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white border border-red-500/30'}`}
                     >
-                        <ArrowUpRight size={16} /> {safeMode ? "Build Rescue Proposal" : "Rescue Funds (Distributor)"}
+                        {(!addresses?.DISTRIBUTOR || addresses?.DISTRIBUTOR === ethers.ZeroAddress) ? "Wrong Network" : <><ArrowUpRight size={16} /> {safeMode ? "Build Rescue Proposal" : "Rescue Funds (Distributor)"}</>}
                     </button>
                 </div>
 
@@ -623,10 +817,13 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                             </div>
                             <h4 className="text-lg font-semibold text-white">Treasury Transfers</h4>
                         </div>
-                        <p className="text-xs text-gray-400 mb-6">
-                            {safeMode
-                                ? "Build a Safe-ready treasury transfer payload. No funds move from the connected signer in production-safe mode."
-                                : "Route assets from the connected signer wallet to approved operational wallets or recipients."}
+                        <p className="text-xs text-gray-400 mb-6 flex flex-col gap-1">
+                            <span>
+                                {safeMode
+                                    ? `Build a Safe-ready treasury transfer payload for the ${nativeTokenSymbol} network.`
+                                    : `Route assets natively on the ${nativeTokenSymbol} network from the connected signer wallet.`}
+                            </span>
+                            <strong className="text-accent-purple">Transfers operate locally on the connected chain.</strong>
                         </p>
 
                         <div className="space-y-3">
@@ -670,8 +867,87 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                         onClick={handleTreasuryTransfer}
                         className="mt-6 w-full bg-accent-purple/10 hover:bg-accent-purple text-accent-purple hover:text-white border border-accent-purple/30 p-2.5 rounded-lg flex justify-center items-center gap-2 transition-all duration-300 font-bold text-sm"
                     >
-                        <ArrowUpRight size={16} /> {safeMode ? "Build Safe Transfer" : "Execute Transfer"}
+                        <ArrowUpRight size={16} /> {safeMode ? `Build ${nativeTokenSymbol} Safe Transfer` : `Execute ${nativeTokenSymbol} Transfer`}
                     </button>
+                </div>
+
+                {/* CROSS-CHAIN BUCKET REFILL CARD */}
+                <div className="glass-card p-6 flex flex-col justify-between group hover:shadow-[0_0_20px_rgba(59,130,246,0.15)] transition-all duration-300">
+                    <div>
+                        <div className="flex items-center gap-2 mb-4">
+                            <div className="p-2 bg-accent-blue/10 rounded-lg text-accent-blue">
+                                <RefreshCw size={20} />
+                            </div>
+                            <h4 className="text-lg font-semibold text-white">Bucket Refill (LZ)</h4>
+                        </div>
+                        <p className="text-xs text-gray-400 mb-4">
+                            Replenish EIT inventory on Base or Arbitrum. This moves tokens from the Polygon hub to the destination crowdsale bucket via LayerZero OFT.
+                        </p>
+                        {refillTargetChain && (
+                            <div className="p-2 bg-white/5 border border-white/10 rounded-lg mb-4">
+                                <div className="text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Target Crowdsale</div>
+                                <div className="text-[11px] text-accent-gold font-mono break-all">{TARGET_CROWDSALES[refillTargetChain]}</div>
+                            </div>
+                        )}
+
+                        <div className="space-y-3">
+                            <div>
+                                <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">Target Network</label>
+                                <select
+                                    className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-xs focus:border-accent-blue/50 focus:outline-none transition-colors appearance-none"
+                                    value={refillTargetChain}
+                                    onChange={(e) => { setRefillTargetChain(e.target.value); setRefillQuote(null); }}
+                                >
+                                    <option value="" disabled>Select Chain</option>
+                                    <option value="Base">Base Sepolia</option>
+                                    <option value="Arbitrum">Arbitrum Sepolia</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label className="block text-[10px] text-gray-400 uppercase tracking-widest font-semibold mb-1">EIT Amount</label>
+                                <input
+                                    type="text"
+                                    className="w-full bg-black/40 border border-white/10 rounded-lg p-2 text-white font-mono text-sm focus:border-accent-blue/50 focus:outline-none transition-colors"
+                                    placeholder="e.g. 100,000"
+                                    value={refillAmount}
+                                    onChange={(e) => { setRefillAmount(e.target.value); setRefillQuote(null); }}
+                                />
+                            </div>
+                            
+                            {refillQuote && (
+                                <div className="p-2 bg-blue-500/10 border border-blue-500/20 rounded-lg">
+                                    <div className="flex justify-between items-center text-[10px]">
+                                        <span className="text-blue-400 font-bold uppercase">Estimated Fee:</span>
+                                        <span className="text-white font-mono">{ethers.formatEther(refillQuote)} POL</span>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    
+                    {refillError && (
+                        <div className="p-2 mt-2 bg-red-500/10 border border-red-500/20 rounded-lg">
+                            <p className="text-[11px] text-red-400 font-mono break-all">{refillError}</p>
+                        </div>
+                    )}
+
+                    <div className="flex gap-2 mt-6">
+                        <button
+                            onClick={getRefillQuote}
+                            disabled={isQuoting || !refillAmount || !refillTargetChain}
+                            className="flex-1 bg-white/5 hover:bg-white/10 text-white border border-white/10 p-2.5 rounded-lg flex justify-center items-center gap-2 transition-all duration-300 font-bold text-xs disabled:opacity-50"
+                        >
+                            {isQuoting ? <RefreshCw size={14} className="animate-spin" /> : <DollarSign size={14} />}
+                            {isQuoting ? "Quoting..." : "Fetch Quote"}
+                        </button>
+                        <button
+                            onClick={handleRefill}
+                            disabled={!refillQuote}
+                            className="flex-1 bg-accent-blue/10 hover:bg-accent-blue text-accent-blue hover:text-white border border-accent-blue/30 p-2.5 rounded-lg flex justify-center items-center gap-2 transition-all duration-300 font-bold text-xs disabled:opacity-30 disabled:cursor-not-allowed"
+                        >
+                            <ArrowUpRight size={14} /> {safeMode ? "Build Refill Proposal" : "Refill Bucket"}
+                        </button>
+                    </div>
                 </div>
             </div>
 

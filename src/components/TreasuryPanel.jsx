@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Landmark, ArrowUpRight, DollarSign, Wallet, RefreshCw, AlertTriangle, X, History, ExternalLink, LifeBuoy, ShieldAlert } from 'lucide-react';
+import { Landmark, ArrowUpRight, DollarSign, Wallet, RefreshCw, AlertTriangle, X, History, ExternalLink, LifeBuoy, ShieldAlert, Zap } from 'lucide-react';
 import { ethers } from 'ethers';
 import { multicall3, MULTICALL3_ADDRESS } from '../utils/multicall';
 import { logAdminActivity } from '../utils/logger';
@@ -11,13 +11,50 @@ import TokenABI from '../EnsureInsuredToken.json';
 import { getChainConfig, getEthereumProvider } from '../multichain-config';
 const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProcessing, adminKey, showNotification }) => {
     const [nativeTokenSymbol, setNativeTokenSymbol] = useState("Asset");
+    const [currentChainId, setCurrentChainId] = useState(null);
+
+    const getAdjustedGasSettings = async () => {
+        if (!signer?.provider) return {};
+        try {
+            const network = await signer.provider.getNetwork();
+            const chainId = Number(network.chainId);
+            const feeData = await signer.provider.getFeeData();
+            
+            // Polygon Amoy (80002) and Mainnet (137) often require a minimum of 30 Gwei
+            const isPolygon = chainId === 80002 || chainId === 137;
+            
+            if (isPolygon) {
+                const minGwei = ethers.parseUnits("30", "gwei");
+                
+                // If the network suggests higher than 30, use current. Otherwise, force 30.
+                const maxPriorityFee = feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas > minGwei 
+                    ? feeData.maxPriorityFeePerGas 
+                    : minGwei;
+                
+                const maxFee = feeData.maxFeePerGas && feeData.maxFeePerGas > minGwei 
+                    ? feeData.maxFeePerGas 
+                    : minGwei;
+
+                return {
+                    maxPriorityFeePerGas: maxPriorityFee,
+                    maxFeePerGas: maxFee
+                };
+            }
+            return {}; // Use defaults for other chains
+        } catch (e) {
+            console.warn("Gas estimation refinement failed:", e);
+            return {};
+        }
+    };
 
     useEffect(() => {
         const detect = async () => {
             if (signer?.provider) {
                 try {
                     const network = await signer.provider.getNetwork();
-                    setNativeTokenSymbol(getChainConfig(Number(network.chainId)).nativeToken);
+                    const chainId = Number(network.chainId);
+                    setCurrentChainId(chainId);
+                    setNativeTokenSymbol(getChainConfig(chainId).nativeToken);
                     return;
                 } catch (e) {}
             }
@@ -45,6 +82,41 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
     const [refillQuote, setRefillQuote] = useState(null);
     const [isQuoting, setIsQuoting] = useState(false);
     const [refillError, setRefillError] = useState("");
+    const [isSwitching, setIsSwitching] = useState(false);
+    
+    const handleSwitchToPolygon = async () => {
+        if (!window.ethereum) return;
+        setIsSwitching(true);
+        try {
+            const polygonAmoyId = "0x13882"; // 80002
+            await window.ethereum.request({
+                method: 'wallet_switchEthereumChain',
+                params: [{ chainId: polygonAmoyId }],
+            });
+        } catch (switchError) {
+            // This error code indicates that the chain has not been added to MetaMask.
+            if (switchError.code === 4902) {
+                try {
+                    await window.ethereum.request({
+                        method: 'wallet_addEthereumChain',
+                        params: [
+                            {
+                                chainId: '0x13882',
+                                chainName: 'Polygon Amoy Testnet',
+                                nativeCurrency: { name: 'POL', symbol: 'POL', decimals: 18 },
+                                rpcUrls: ['https://rpc-amoy.polygon.technology'],
+                                blockExplorerUrls: ['https://amoy.polygonscan.com/'],
+                            },
+                        ],
+                    });
+                } catch (addError) {
+                    console.error(addError);
+                }
+            }
+        } finally {
+            setIsSwitching(false);
+        }
+    };
     
     const CHAIN_EIDS = {
         "Base": 40245,
@@ -237,7 +309,8 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 try {
                     const crdAddr = addresses.CROWDSALE && typeof addresses.CROWDSALE === 'string' && addresses.CROWDSALE.startsWith('0x') ? addresses.CROWDSALE : ethers.ZeroAddress;
                     const contract = new ethers.Contract(crdAddr, CrowdsaleABI.abi, signer);
-                    const tx = await contract.withdrawUnsoldTokens();
+                    const gasOverrides = await getAdjustedGasSettings();
+                    const tx = await contract.withdrawUnsoldTokens(gasOverrides);
                     setStatus(`Transaction submitted... Hash: ${tx.hash.substring(0, 10)}...`);
                     
                     const receipt = await tx.wait();
@@ -314,7 +387,8 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 try {
                     const distAddr = addresses.DISTRIBUTOR && typeof addresses.DISTRIBUTOR === 'string' && addresses.DISTRIBUTOR.startsWith('0x') ? addresses.DISTRIBUTOR : ethers.ZeroAddress;
                     const contract = new ethers.Contract(distAddr, DistributorABI.abi, signer);
-                    const tx = await contract.withdrawEmergency(emergencyTokenAddress, ethers.parseUnits(sanitizedAmt, 18));
+                    const gasOverrides = await getAdjustedGasSettings();
+                    const tx = await contract.withdrawEmergency(emergencyTokenAddress, ethers.parseUnits(sanitizedAmt, 18), gasOverrides);
                     setStatus(`Transaction submitted...`);
                     
                     const receipt = await tx.wait();
@@ -446,11 +520,15 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
         setStatus(`Initiating ${refillTargetChain} Refill...`);
         try {
             const tokenContract = new ethers.Contract(addresses.EIT, TokenABI.abi, signer);
+            const gasOverrides = await getAdjustedGasSettings();
             const tx = await tokenContract.send(
                 sendParam,
                 msgFee,
                 await signer.getAddress(),
-                { value: refillQuote }
+                { 
+                    value: refillQuote,
+                    ...gasOverrides
+                }
             );
 
             setStatus(`Refill submitted... Hash: ${tx.hash.substring(0, 10)}...`);
@@ -552,10 +630,12 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                 setStatus("Initiating Treasury Transfer...");
                 try {
                     let tx;
+                    const gasOverrides = await getAdjustedGasSettings();
                     if (transferToken === "ETH") {
                         tx = await signer.sendTransaction({
                             to: transferRecipient,
-                            value: ethers.parseEther(transferAmount.toString())
+                            value: ethers.parseEther(transferAmount.toString()),
+                            ...gasOverrides
                         });
                     } else {
                         let tokenAddress;
@@ -565,7 +645,7 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                         else if (transferToken === "USDC") { tokenAddress = (addresses?.USDC && typeof addresses.USDC === 'string' && addresses.USDC.startsWith('0x')) ? addresses.USDC : (addresses?.USDT && typeof addresses.USDT === 'string' && addresses.USDT.startsWith('0x') ? addresses.USDT : ethers.ZeroAddress); decimals = 6; } // Mock mapping for testnet
 
                         const tokenContract = new ethers.Contract(tokenAddress, ERC20_ABI, signer);
-                        tx = await tokenContract.transfer(transferRecipient, ethers.parseUnits(transferAmount.toString(), decimals));
+                        tx = await tokenContract.transfer(transferRecipient, ethers.parseUnits(transferAmount.toString(), decimals), gasOverrides);
                     }
 
                     setStatus(`Transaction submitted... Hash: ${tx.hash.substring(0, 10)}...`);
@@ -913,6 +993,24 @@ const TreasuryPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                                     onChange={(e) => { setRefillAmount(e.target.value); setRefillQuote(null); }}
                                 />
                             </div>
+
+                            {currentChainId && currentChainId !== 80002 && (
+                                <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-lg flex flex-col gap-2">
+                                    <div className="flex items-center gap-2 text-red-400 text-[11px] font-bold">
+                                        <ShieldAlert size={14} />
+                                        WRONG NETWORK FOR REFILL
+                                    </div>
+                                    <p className="text-[10px] text-gray-400">Refills must be initiated from the Polygon Hub. Please switch network to continue.</p>
+                                    <button
+                                        onClick={handleSwitchToPolygon}
+                                        disabled={isSwitching}
+                                        className="w-full py-1.5 bg-red-500/20 hover:bg-red-500/40 text-red-400 rounded-md text-[10px] font-bold uppercase tracking-wider transition-all flex justify-center items-center gap-2"
+                                    >
+                                        {isSwitching ? <RefreshCw size={12} className="animate-spin" /> : <Zap size={12} />}
+                                        Switch to Polygon Amoy
+                                    </button>
+                                </div>
+                            )}
                             
                             {refillQuote && (
                                 <div className="p-2 bg-blue-500/10 border border-blue-500/20 rounded-lg">

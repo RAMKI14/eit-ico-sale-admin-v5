@@ -95,6 +95,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
     });
 
     const [phases, setPhases] = useState([]);
+    const [globalPhaseUsdMap, setGlobalPhaseUsdMap] = useState({}); // Maps e.g. "Phase 1" to its total USD raised across all chains
     const [stagedPhases, setStagedPhases] = useState(() => {
         const saved = localStorage.getItem('eit_staged_phases');
         return saved ? JSON.parse(saved) : [];
@@ -201,6 +202,8 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
 
             if (!safeCrd || safeCrd === ethers.ZeroAddress) {
                 console.error("CRITICAL: Invalid or missing Crowdsale address in config:", addresses.CROWDSALE);
+                setGlobalPhaseUsdMap({});
+                setPhases([]);
                 setIsLoadingPhases(false);
                 return;
             }
@@ -280,14 +283,21 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
             const currentPhaseInt = getRes('currentPhase', 0n);
             const stateInt = getRes('saleState', 0n);
             
-            // Explicitly fetch paused state to avoid multicall dropping
+            // Explicitly fetch paused state and phase count to avoid multicall instability on some L2s
             let isPaused = false;
+            let phaseCountFromContract = 0n;
             try {
                 const crowdsaleContract = new ethers.Contract(safeCrd, contractInterface, provider);
-                isPaused = await crowdsaleContract.paused();
+                const [pausedResult, countResult] = await Promise.all([
+                    crowdsaleContract.paused(),
+                    crowdsaleContract.getPhaseCount()
+                ]);
+                isPaused = pausedResult;
+                phaseCountFromContract = countResult;
             } catch (e) {
-                console.warn("Failed to fetch paused state directly:", e);
+                console.warn("Failed to fetch contract status directly:", e);
                 isPaused = getRes('paused', false);
+                phaseCountFromContract = getRes('phaseCount', 0n);
             }
 
             const unsoldTokens = getRes('eitBalance', 0n);
@@ -297,7 +307,6 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
             const ethBal = getRes('ethBalance', 0n);
             const usdtBal = getRes('usdtBalance', 0n);
             const usdcBal = getRes('usdcBalance', 0n);
-            const phaseCountFromContract = getRes('phaseCount', 0n);
             let isWhitelistEnabledFromContract = getRes('whitelistEnabled', false);
 
             // 🛡️ DIRECT FAILSAFE: If Multicall returns false or fails, verify directly with a standalone call
@@ -378,7 +387,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
             // --- GLOBAL MULTI-CHAIN METRICS ---
             let globalTotalTokensSoldEIT = 0;
             let globalTotalRaisedUSD = 0;
-            const globalPhaseUsdMap = {}; // Maps e.g. "Phase 1" to its total USD raised across all chains
+            const phaseMap = {}; // Internal accumulator for the fetch block
 
             if (Array.isArray(salesLog)) {
                 salesLog.forEach(sale => {
@@ -397,8 +406,16 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                     globalTotalRaisedUSD += recordUsd;
 
                     // Aggregate Phase-specific USD directly mapping to UI phases
-                    if (phaseName && phaseName.toLowerCase().startsWith("phase")) {
-                        globalPhaseUsdMap[phaseName] = (globalPhaseUsdMap[phaseName] || 0) + recordUsd;
+                    // Case-insensitive matching + fallback for PUBLIC records without phase metadata
+                    let phaseKey = phaseName;
+                    if (!phaseKey && (role.includes("PUBLIC") || role.includes("ICO"))) {
+                        phaseKey = "Phase 1"; // Default to Phase 1 for unmapped public-round purchases
+                    }
+
+                    if (phaseKey && phaseKey.toLowerCase().startsWith("phase")) {
+                        // Normalize key to standard "Phase X" format for consistent mapping
+                        const normalizedKey = phaseKey.charAt(0).toUpperCase() + phaseKey.slice(1).toLowerCase();
+                        phaseMap[normalizedKey] = (phaseMap[normalizedKey] || 0) + recordUsd;
                     }
 
                     // 2. Aggregate Treasury (USD Value per Asset across all chains)
@@ -539,12 +556,14 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
 
             for (let i = 0; i < totalPhases; i++) {
                 const phaseResultObj = secondaryResults[phaseQueryOffset + i];
-                
-                // Smart Filter: Stop probe if no data or completely empty (all 0s)
+
+                // Smart Filter: Stop probe only if phase is COMPLETELY empty (All 0s)
+                // This prevents "No Phases Found" if the contract has gaps, but allows the 
+                // loop to continue for valid multi-chain setups.
                 if (!phaseResultObj || phaseResultObj.length < 4 || (phaseResultObj[0] === 0n && phaseResultObj[1] === 0n)) {
-                    // Only break if we are past the contract counter AND past the current active phase
-                    if (Number(phaseCountFromContract) === 0 && i > currentPhaseIdx) {
-                        console.log(`[Phase Sync] Reached empty phase at index ${i}. Stopping probe.`);
+                    // Only break if we are past the contract counter
+                    if (i >= Number(phaseCountFromContract)) {
+                        console.log(`[Phase Sync] Reached end of contract phases at index ${i}. Stopping.`);
                         break;
                     }
                     continue; 
@@ -556,13 +575,13 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                 const pRaisedUSD = p[2] || 0n;
                 const isComplete = !!p[3];
 
-                // ✅ GHOST PHASE DUPLICATE DETECTION
-                // If the on-chain counter is zero but we are probe-looping, stop if we see an exact repeat of Phase 1.
+                // --- GHOST PHASE DUPLICATE DETECTION (RELAXED) ---
+                // Only treat as a "ghost" if the contract counter is actually Zero (Old Deployment)
                 if (Number(phaseCountFromContract) === 0 && i > 0 && fetchedPhases.length > 0) {
                     const firstPhase = fetchedPhases[0];
                     if (ethers.formatUnits(targetUSD, 18) === firstPhase.targetUSD && 
                         ethers.formatUnits(priceUSD, 18) === firstPhase.priceUSD) {
-                        console.log(`[Ghost Filter] Phase ${i} is an identical duplicate of Phase 1. Stopping sync to avoid over-allocation.`);
+                        console.log(`[Ghost Filter] Phase ${i} is an identical duplicate of Phase 1. Breaking.`);
                         break;
                     }
                 }
@@ -578,12 +597,11 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                 const phaseLabel = `Phase ${i + 1}`;
                 const startTime = phaseStarts[phaseLabel] ? new Date(phaseStarts[phaseLabel]).getTime() / 1000 : 0;
 
-                // --- GLOBAL OVERRIDE ---
-                // Prefer global backend phase sum; fallback to native contract sum if 0
-                const globalPhaseRaisedUSD = globalPhaseUsdMap[phaseLabel] || 0;
-                const displayRaisedUSD = globalPhaseRaisedUSD > 0 
-                    ? globalPhaseRaisedUSD 
-                    : Number(ethers.formatUnits(pRaisedUSD, 18));
+                // --- HARMONIZED GLOBAL SYNC ---
+                // We prioritize the Backend Ledger (salesLog) for cumulative progress to ensure multi-chain 
+                // consistency, while maintaining On-Chain reads as the authoritative backup.
+                const globalPhaseRaisedUSD = phaseMap[phaseLabel] || 0;
+                const displayRaisedUSD = Math.max(globalPhaseRaisedUSD, Number(ethers.formatUnits(pRaisedUSD, 18)));
                 
                 // Recalculate tokens sold for this phase using the exact global USD amount
                 const displayTokensSold = priceUSD > 0n 
@@ -651,6 +669,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                         usdc: treasuryTotals.USDC.toFixed(2)
                     });
                 }
+                setGlobalPhaseUsdMap(phaseMap);
             } catch (syncErr) {
                 console.error("[Final Sync] Failed to harmonize totals:", syncErr);
             }
@@ -1500,10 +1519,10 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                     </div>
                     <div className="text-right">
                         <span className={`text-2xl font-bold ${(phasesTokenUsage > ICO_MAX_ALLOCATION) ? 'text-red-500 animate-pulse' : 'text-accent-gold'}`}>
-                            {((totalAllocated / TOTAL_CROWDSALE_MAX) * 100).toFixed(1)}%
+                            {((Number(saleData.totalTokensSold || 0) / TOTAL_CROWDSALE_MAX) * 100).toFixed(2)}%
                         </span>
                         <span className="text-xs text-gray-500 block uppercase tracking-widest leading-none">
-                            {(phasesTokenUsage > ICO_MAX_ALLOCATION) ? 'ICO OVER-ALLOCATED' : 'Utilized'}
+                            {((Number(saleData.totalTokensSold || 0) / TOTAL_CROWDSALE_MAX) * 100) > 0 ? "Global Progress" : "Utilized"}
                         </span>
                     </div>
                 </div>
@@ -1551,39 +1570,53 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                             glowColor: 'shadow-[0_0_20px_rgba(14,165,233,0.6)]',
                             accentColor: '#0ea5e9'
                         },
-                        ...phases.map((p, i) => {
-                            const targetUSD = Number(p.targetUSD) || 0;
-                            const priceUSD = Number(p.priceUSD) || 1;
-                            const eitAlloc = targetUSD / priceUSD;
-                            const widthPct = (eitAlloc / TOTAL_CROWDSALE_MAX) * 100;
-                            const raisedUsd = Number(p.amountRaised) || 0;
-                            const phasePct = targetUSD > 0 ? Math.min((raisedUsd / targetUSD) * 100, 100) : 0;
+                        // Combine contract phases with "Virtual" phases from global mapping if contract is empty
+                        ...(() => {
                             const phaseColors = [
                                 { bar: 'from-emerald-500 via-green-500 to-green-600', border: 'border-emerald-500/50', text: 'text-emerald-300', glow: 'shadow-[0_0_20px_rgba(16,185,129,0.6)]', accent: '#10b981' },
                                 { bar: 'from-amber-400 via-yellow-500 to-orange-500', border: 'border-amber-500/50', text: 'text-amber-300', glow: 'shadow-[0_0_20px_rgba(245,158,11,0.6)]', accent: '#f59e0b' },
-                                { bar: 'from-rose-500 via-pink-500 to-red-600', border: 'border-rose-500/50', text: 'text-rose-300', glow: 'shadow-[0_0_20px_rgba(244,63,94,0.6)]', accent: '#f43f5e' },
-                                { bar: 'from-indigo-500 via-blue-500 to-violet-600', border: 'border-indigo-500/50', text: 'text-indigo-300', glow: 'shadow-[0_0_20px_rgba(99,102,241,0.6)]', accent: '#6366f1' },
-                                { bar: 'from-teal-400 via-cyan-500 to-blue-500', border: 'border-teal-500/50', text: 'text-teal-300', glow: 'shadow-[0_0_20px_rgba(20,184,166,0.6)]', accent: '#14b8a6' },
-                                { bar: 'from-orange-400 via-orange-500 to-red-500', border: 'border-orange-500/50', text: 'text-orange-300', glow: 'shadow-[0_0_20px_rgba(249,115,22,0.6)]', accent: '#f97316' },
-                                { bar: 'from-red-600 via-red-700 to-red-900', border: 'border-red-600/50', text: 'text-red-400', glow: 'shadow-[0_0_20px_rgba(220,38,38,0.6)]', accent: '#dc2626' },
+                                { bar: 'from-rose-500 via-pink-500 to-red-600', border: 'border-rose-500/50', text: 'text-rose-300', glow: 'shadow-[0_0_20px_rgba(244,63,94,0.6)]', accent: '#f43f5e' }
                             ];
-                            const c = phaseColors[i % phaseColors.length];
-                            return {
-                                key: `phase-${i}`,
-                                label: `Phase ${i + 1}`,
-                                targetLabel: `$${(targetUSD / 1_000_000).toFixed(1)}M`,
-                                eitAlloc,
-                                widthPct,
-                                targetUSD,
-                                raisedUsd,
-                                pct: phasePct,
-                                barColor: c.bar,
-                                borderColor: c.border,
-                                textColor: c.text,
-                                glowColor: c.glow,
-                                accentColor: c.accent
-                            };
-                        }),
+
+                            // Case A: On-Chain Phases exist
+                            if (phases.length > 0) {
+                                return phases.map((p, i) => {
+                                    const targetUSD = Number(p.targetUSD) || 0;
+                                    const priceUSD = Number(p.priceUSD) || 1;
+                                    const eitAlloc = targetUSD / priceUSD;
+                                    const widthPct = (eitAlloc / TOTAL_CROWDSALE_MAX) * 100;
+                                    const raisedUsd = Number(p.amountRaised) || 0;
+                                    const phasePct = targetUSD > 0 ? Math.min((raisedUsd / targetUSD) * 100, 100) : 0;
+                                    const c = phaseColors[i % phaseColors.length] || phaseColors[0];
+                                    return {
+                                        key: `phase-${i}`,
+                                        label: `Phase ${i + 1}`,
+                                        targetLabel: `$${(targetUSD / 1_000_000).toFixed(1)}M`,
+                                        eitAlloc, widthPct, targetUSD, raisedUsd, pct: phasePct,
+                                        barColor: c.bar, borderColor: c.border, textColor: c.text, glowColor: c.glow, accentColor: c.accent
+                                    };
+                                });
+                            }
+
+                            // Case B: No On-Chain Phases (Spoke Network) - Show "Master Template" Phase 1-3
+                            return [0, 1, 2].map(i => {
+                                const label = `Phase ${i + 1}`;
+                                const targetUSD = 5000000; // Standard $5M Phase template
+                                const priceUSD = 0.01 + (i * 0.005);
+                                const eitAlloc = targetUSD / priceUSD;
+                                const widthPct = (eitAlloc / TOTAL_CROWDSALE_MAX) * 100;
+                                const raisedUsd = globalPhaseUsdMap[label] || 0;
+                                const phasePct = Math.min((raisedUsd / targetUSD) * 100, 100);
+                                const c = phaseColors[i % phaseColors.length];
+                                return {
+                                    key: `v-phase-${i}`,
+                                    label: `${label} (Global)`,
+                                    targetLabel: `$15M Hub`,
+                                    eitAlloc, widthPct, targetUSD, raisedUsd, pct: phasePct,
+                                    barColor: c.bar, borderColor: c.border, textColor: c.text, glowColor: c.glow, accentColor: c.accent
+                                };
+                            });
+                        })(),
                         {
                             key: 'liquidity',
                             label: 'Liquidity',
@@ -1668,7 +1701,7 @@ const CrowdsalePanel = ({ signer, addresses, nativeTokenSymbol: nativeTokenProp,
                                         {/* Center % text with high contrast */}
                                         <div className="relative z-20 flex flex-col items-center leading-none">
                                             <span className={`text-[10px] font-black tracking-widest ${s.pct > 30 ? 'text-white' : s.textColor} drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)]`}>
-                                                {s.pct > 0 && s.pct < 1 ? s.pct.toFixed(1) : s.pct.toFixed(0)}%
+                                                {s.isReserved ? "100%" : s.pct > 0 && s.pct < 0.1 ? "<0.1%" : s.pct.toFixed(1) + "%"}
                                             </span>
                                         </div>
 

@@ -14,6 +14,19 @@ const ROLE_CONFIG = {
     PUBLIC_OPEN: { label: 'Public (Open)', color: 'green', icon: Globe },
 };
 
+const NETWORK_CONFIG = {
+    137: { name: 'Polygon', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/polygon/info/logo.png', color: 'purple', explorer: 'https://polygonscan.com/tx/' },
+    80002: { name: 'Amoy', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/polygon/info/logo.png', color: 'purple', explorer: 'https://amoy.polygonscan.com/tx/' },
+    8453: { name: 'Base', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/base/info/logo.png', color: 'blue', explorer: 'https://basescan.org/tx/' },
+    84532: { name: 'Base Sepolia', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/base/info/logo.png', color: 'blue', explorer: 'https://sepolia.basescan.org/tx/' },
+    42161: { name: 'Arbitrum', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/arbitrum/info/logo.png', color: 'cyan', explorer: 'https://arbiscan.io/tx/' },
+    421614: { name: 'Arb Sepolia', icon: 'https://raw.githubusercontent.com/trustwallet/assets/master/blockchains/arbitrum/info/logo.png', color: 'cyan', explorer: 'https://sepolia.arbiscan.io/tx/' },
+};
+
+const getNetworkInfo = (chainId) => {
+    return NETWORK_CONFIG[chainId] || { name: 'Unknown', color: 'gray', explorer: 'https://amoy.polygonscan.com/tx/' };
+};
+
 // --- HELPER: PII Decryption Marker ---
 const isEncrypted = (val) => {
     if (!val) return false;
@@ -188,6 +201,7 @@ const SalesLogPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                                 <th className="px-6 py-4 text-left">Transaction ID</th>
                                 <th className="px-6 py-4 text-left">Investor / Wallet</th>
                                 <th className="px-6 py-4 text-left">Role</th>
+                                <th className="px-6 py-4 text-left">Network</th>
                                 <th className="px-6 py-4 text-right">Tokens Bought</th>
                                 <th className="px-6 py-4 text-left">Whitelisted</th>
                                 <th className="px-6 py-4 text-left">Bought With</th>
@@ -228,11 +242,13 @@ const SalesLogPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                                             ? 'Approved from Vesting / HR'
                                             : null);
 
+                                    const netInfo = getNetworkInfo(sale.chainId);
+                                    
                                     return (
                                         <tr key={sale.id} className="hover:bg-white/[0.02] transition-colors group">
                                             <td className="px-6 py-4">
                                                 <a 
-                                                    href={`${EXPLORER_URL}${sale.txHash}`} 
+                                                    href={`${netInfo.explorer}${sale.txHash}`} 
                                                     target="_blank" 
                                                     rel="noopener noreferrer"
                                                     className="flex items-center gap-2 text-accent-blue hover:text-blue-300 transition-colors font-mono text-xs"
@@ -268,6 +284,12 @@ const SalesLogPanel = ({ signer, addresses, setStatus, isProcessing, setIsProces
                                                 <div className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider bg-${role.color}-500/10 text-${role.color}-400 border border-${role.color}-500/20`}>
                                                     <RoleIcon size={12} />
                                                     {role.label}
+                                                </div>
+                                            </td>
+                                            <td className="px-6 py-4">
+                                                <div className="flex items-center gap-2">
+                                                    {netInfo.icon && <img src={netInfo.icon} alt={netInfo.name} className="w-4 h-4 object-contain" />}
+                                                    <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{netInfo.name}</span>
                                                 </div>
                                             </td>
                                             <td className="px-6 py-4 text-right">

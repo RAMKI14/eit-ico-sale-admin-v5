@@ -4,7 +4,6 @@ import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContai
 import { ethers } from 'ethers';
 import TokenABI from '../EnsureInsuredToken.json';
 import CrowdsaleABI from '../EITCrowdsale.json';
-import addresses from '../frontend-config.json';
 import { API_URL } from '../utils/logger';
 
 // --- HELPER: Number Formatter ---
@@ -206,7 +205,7 @@ const AddressRow = ({ label, addr }) => {
 };
 
 // --- MAIN COMPONENT ---
-const DashboardPanel = ({ stats, adminKey, account }) => {
+const DashboardPanel = ({ stats, adminKey, account, addresses, connectedChainId }) => {
     // Local State for network & live ICO stats (mocked/fetched)
     const [pauserBalances, setPauserBalances] = useState({
         polygon: { balance: "0", status: "Checking" },
@@ -215,9 +214,9 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
     });
     const [networkStats, setNetworkStats] = useState({
         rpcStatus: "Loading...",
-        connectedChainId: null,
-        chain: "Polygon Amoy",
-        chainId: "80002",
+        connectedChainId: connectedChainId || null,
+        chain: connectedChainId === 84532 ? "Base Sepolia" : connectedChainId === 421614 ? "Arbitrum Sepolia" : "Polygon Amoy",
+        chainId: connectedChainId?.toString() || "80002",
         block: "...",
         gas: "...",
         delay: "--",
@@ -606,7 +605,7 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
             clearInterval(timer);
             clearInterval(oracleTimer);
         };
-    }, [adminKey, account]);
+    }, [adminKey, account, connectedChainId, addresses]);
 
     const fetchNetworkData = async () => {
         if (!isMounted.current) return;
@@ -1264,7 +1263,10 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                 {/* Panel 1: Raised & Progress */}
                 <div className="glass-card p-4 flex flex-col justify-between">
                     <div>
-                        <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider mb-1">Total Raised (USD)</div>
+                        <div className="flex justify-between items-start mb-1">
+                            <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Raised (USD)</div>
+                            <Globe size={12} className="text-accent-gold opacity-50" />
+                        </div>
                         <div className="text-2xl font-semibold text-white">${formatCompact(icoStats.totalRaisedUsd)}</div>
                     </div>
                     {/* Progress Bars */}
@@ -1347,7 +1349,10 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                 {/* Panel 2: Tokens & Investors */}
                 <div className="glass-card p-4 flex flex-col justify-between min-h-[160px]">
                     <div>
-                        <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider mb-1">Total Tokens Sold</div>
+                        <div className="flex justify-between items-start mb-1">
+                            <div className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Tokens Sold</div>
+                            <Activity size={12} className="text-accent-blue opacity-50" />
+                        </div>
                         <div className="text-2xl font-semibold text-white">
                             {formatCompact(icoStats.totalSold || 0)}
                         </div>
@@ -1381,7 +1386,7 @@ const DashboardPanel = ({ stats, adminKey, account }) => {
                         </div>
                     </div>
                     <div className="mt-3 pt-3 border-t border-white/5 flex justify-between items-center">
-                        <span className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Total Investors</span>
+                        <span className="text-gray-400 text-[10px] font-semibold uppercase tracking-wider">Global Investors</span>
                         <div className="flex items-center gap-1.5 text-accent-pink bg-accent-pink/10 px-2 py-0.5 rounded border border-accent-pink/20 font-mono text-xs">
                             <Users size={12} />
                             {icoStats.investorCount}

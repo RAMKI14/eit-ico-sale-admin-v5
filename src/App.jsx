@@ -635,7 +635,7 @@ function App() {
         </div>
 
         <div className="animate-fade-in relative z-10">
-          {activeTab === "overview" && <DashboardPanel stats={stats} adminKey={adminKey} account={account} showNotification={showNotification} />}
+          {activeTab === "overview" && <DashboardPanel stats={stats} adminKey={adminKey} account={account} addresses={addresses} connectedChainId={chainId} showNotification={showNotification} />}
           {activeTab === "crowd" && <CrowdsalePanel signer={signer} addresses={addresses} nativeTokenSymbol={nativeTokenSymbol} connectedChainId={chainId} setStatus={setStatus} isProcessing={isProcessing} setIsProcessing={setIsProcessing} adminKey={adminKey} showNotification={showNotification} />}
           {activeTab === "vesting" && <VestingPanel signer={signer} contractAddresses={addresses} setStatus={setStatus} isProcessing={isProcessing} setIsProcessing={setIsProcessing} adminKey={adminKey} showNotification={showNotification} />}
           {activeTab === "ops" && <OpsPanel signer={signer} addresses={addresses} setStatus={setStatus} isProcessing={isProcessing} setIsProcessing={setIsProcessing} adminKey={adminKey} showNotification={showNotification} />}
